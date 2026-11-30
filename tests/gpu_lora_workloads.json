@@ -340,7 +340,7 @@
                   "command": [
                     "/app/.venv/bin/python",
                     "-c",
-                    "import json, sys, urllib.request\nversion = json.load(urllib.request.urlopen(\"http://127.0.0.1:8000/weight_info\", timeout=1))[\"weight_version\"]\nsys.exit(version != open('$OPEN_RL_TMP_DIR/sampling/sampler-qwen-qwen3-0-6b-fb68f5a6/revision').read())"
+                    "import json, sys, urllib.request\nversion = json.load(urllib.request.urlopen(\"http://127.0.0.1:23501/weight_info\", timeout=1))[\"weight_version\"]\nsys.exit(version != open('$OPEN_RL_TMP_DIR/sampling/sampler-qwen-qwen3-0-6b-fb68f5a6/revision').read())"
                   ]
                 },
                 "periodSeconds": 2,

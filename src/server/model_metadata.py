@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field
 
 from server.accelerators import Accelerator
 from server.store import StateStore
@@ -55,7 +55,8 @@ class TrainingModelMetadata(BaseModel):
   # Set once when the model is created. Records from before these fields ran on GPU.
   trainer_accel_prefs: Annotated[Accelerator, BeforeValidator(first_accelerator)] = "gpu"
   sampler_accel_prefs: Annotated[Accelerator, BeforeValidator(first_accelerator)] = "gpu"
-  trainer_gpus: int = 1
+  # Records from before the rename hold it as trainer_gpus.
+  trainer_device_count: int = Field(default=1, validation_alias=AliasChoices("trainer_device_count", "trainer_gpus"))
   trainer_cp: int = 1
   recipe: Literal["rl", "sft"] | None = None
   client_log_id: str | None = None
@@ -74,13 +75,13 @@ class TrainingModelMetadata(BaseModel):
     """Whether other workers may time-slice this job's GPUs. An FFT worker
     suspends between turns. A LoRA worker cannot, so its GPUs are never shared.
     A multi-GPU trainer is a torchrun group, which cannot park either."""
-    return self.fine_tuning_type != "lora" and not self.exclusive and self.trainer_gpus == 1
+    return self.fine_tuning_type != "lora" and not self.exclusive and self.trainer_device_count == 1
 
   def shares_runtime(self) -> bool:
     """Whether this job's workers may serve other jobs too. A LoRA worker serves
     many jobs, one adapter each. An FFT worker serves one job. A multi-GPU
     trainer is sized for its job, so it serves only that job."""
-    return self.fine_tuning_type == "lora" and not self.exclusive and self.trainer_gpus == 1
+    return self.fine_tuning_type == "lora" and not self.exclusive and self.trainer_device_count == 1
 
   def accelerator_for(self, role: str) -> Accelerator:
     """The accelerator a role's workers run on."""

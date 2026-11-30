@@ -1,6 +1,7 @@
 # OpenRL: self-hosted API for your RL Infrastructure
 
 [![Release](https://img.shields.io/github/v/release/openrl-dev/openrl?label=release)](https://github.com/openrl-dev/openrl/releases/latest)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16402/badge)](https://www.bestpractices.dev/projects/16402)
 
 OpenRL implements [Tinker](https://tinker-docs.thinkingmachines.ai/) compatible API for fine-tuning language models that you can run on your own infrastructure (machine or a kubernetes cluster). You can use the Tinker SDK to orchestrate RL training loops by writing imperative Python code directly from your local machine.
 
@@ -80,7 +81,7 @@ def parse_and_score_response(text: str) -> float: ...
 
 
 async def rlvr_loop():
-  service_client = tinker.ServiceClient(base_url="http://127.0.0.1:9003")
+  service_client = tinker.ServiceClient(base_url="http://127.0.0.1:23500")
 
   # 1. Create Model
   training_client = await service_client.create_lora_training_client_async(base_model="Qwen/Qwen3-4B-Instruct-2507", rank=16)
@@ -169,7 +170,10 @@ Participation in this project is governed by our [Code of Conduct](CODE_OF_CONDU
 
 ## License
 
-This project is licensed under the [Apache 2.0 License](LICENSE).
+Code is licensed under the [Apache 2.0 License](LICENSE). Documentation, including the
+`docs/` tree, the website content under `site/`, and this README, is licensed under
+[Creative Commons Attribution 4.0 International](LICENSE-docs) (CC BY 4.0), per the
+[CNCF IP Policy](https://github.com/cncf/foundation/blob/main/charter.md#11-ip-policy).
 
 ## Disclaimer
 
