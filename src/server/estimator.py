@@ -1,6 +1,7 @@
 """Sizes a worker from its model's parameter count."""
 
 import logging
+import os
 import re
 from dataclasses import dataclass
 
@@ -67,9 +68,11 @@ def parameter_count(base_model: str) -> int | None:
   return MODEL_TO_PARAM_COUNT.get(normalize_model_id(base_model))
 
 
-# Trainer on the device: fft 8 B/param (bf16 weights + grads + fp32 master),
-# frozen base 2 B/param; plus activations.
+# Trainer on the device: fft 8 B/param (bf16 weights + grads + optimizer),
+# frozen base 2 B/param; plus activations. FP32 master weights + fp32 AdamW
+# moments under bf16 compute add 8 B/param on device and host.
 TRAINER_DEVICE_BYTES_PER_PARAM = {"full": 8, "lora": 2}
+MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM = 8
 TRAINER_DEVICE_RESERVE_BYTES = 4 * GIB
 # Sampler on the device: bf16 weights, vLLM's activation peak and CUDA graphs,
 # LoRA slot buffers (max_loras 8, rank 64) for a LoRA sampler, and a KV cache
@@ -111,6 +114,11 @@ def gib(n: int) -> str:
   return f"{-(-n // GIB)}Gi"
 
 
+def parse_gib(value: str) -> int:
+  """'240Gi' or '240' -> bytes."""
+  return int(float(value.strip().removesuffix("Gi")) * GIB)
+
+
 @dataclass(frozen=True)
 class Footprint:
   accelerator_bytes: int
@@ -145,6 +153,7 @@ def footprint(
   *,
   devices: int = 1,
   shards: int = 1,
+  master_dtype: str | None = None,
 ) -> Footprint:
   """Device bytes are per device; host bytes are for the whole pod (`devices` processes).
 
@@ -169,5 +178,11 @@ def footprint(
     host = params * SHARDED_TRAINER_HOST_BYTES_PER_PARAM + HOST_OVERHEAD_BYTES[(accelerator, role)] * devices
   else:
     host = (params * HOST_BYTES_PER_PARAM[(kind, role)] + HOST_OVERHEAD_BYTES[(accelerator, role)]) * devices
+  if role == "trainer" and kind == "full" and master_dtype == "float32":
+    device += params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM // shards
+    host += params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM * (1 if shards > 1 else devices)
+  override = os.getenv("OPEN_RL_FFT_TRAINER_HOST_MEMORY") if (kind, role) == ("full", "trainer") else None
+  if override:
+    host = parse_gib(override)
   host_limit = None if accelerator == "tpu" else int(host * HOST_LIMIT_FACTOR)
   return Footprint(device, host, host_limit)

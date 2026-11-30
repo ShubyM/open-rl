@@ -92,12 +92,21 @@ def worker_env(meta: TrainingModelMetadata, base_model: str, runtime: str, is_lo
     # The per-device budget this worker was sized for; a sampler derives its
     # vLLM fraction from it against the device it actually gets.
     "OPEN_RL_ACCELERATOR_MEMORY": str(
-      footprint(base_model, meta.fine_tuning_type, role, meta.accelerator_for(role), shards=shards).accelerator_bytes
+      footprint(
+        base_model,
+        meta.fine_tuning_type,
+        role,
+        meta.accelerator_for(role),
+        shards=shards,
+        master_dtype=meta.master_dtype,
+      ).accelerator_bytes
     ),
   }
   env["OPEN_RL_WEIGHT_SYNC_STRATEGY"] = meta.weight_sync_config.strategy
   if role == "trainer":
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    if meta.master_dtype is not None:
+      env["OPEN_RL_MASTER_DTYPE"] = meta.master_dtype
     if meta.trainer_backend in ("automodel", "torchtitan"):
       env["OPEN_RL_TRAINER_BACKEND"] = meta.trainer_backend
     if meta.trainer_device_count > 1:
