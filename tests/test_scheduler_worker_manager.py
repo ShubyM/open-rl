@@ -283,15 +283,20 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     for worker in (trainer, sampler):
       self.assertNotIn("envFrom", worker["spec"]["template"]["spec"]["containers"][0])
 
-  def test_a_tpu_worker_without_its_image_fails_naming_the_variable(self) -> None:
-    s = self.store_with("job-tpu", {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "sampler_accel_prefs": "tpu"})
-    env = {k: v for k, v in os.environ.items() if k not in {"OPEN_RL_TPU_TRAINER_IMAGE", "OPEN_RL_TPU_SAMPLER_IMAGE"}}
-    with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, env, clear=True):
-      self.manager.ensure("job-tpu", "trainer")
-      with self.assertRaisesRegex(RuntimeError, "OPEN_RL_TPU_SAMPLER_IMAGE"):
-        self.manager.ensure("job-tpu", "sampler")
-    # The GPU trainer still went out; the TPU sampler never did.
-    self.assertEqual([w["spec"]["role"] for w in self.api.created], ["trainer"])
+  def test_tpu_workers_use_published_default_images_when_env_unset_or_empty(self) -> None:
+    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": "tpu", "sampler_accel_prefs": "tpu"}
+    for overrides in ({}, {"OPEN_RL_TPU_TRAINER_IMAGE": "", "OPEN_RL_TPU_SAMPLER_IMAGE": ""}):
+      with self.subTest(overrides=overrides):
+        api, k8s = FakeCustomObjectsApi(), FakeApi()
+        manager = SchedulerWorkerManager(custom_api=api, apps_api=k8s, networking_api=k8s)
+        s = self.store_with("job-tpu", meta)
+        env = {k: v for k, v in os.environ.items() if k not in {"OPEN_RL_TPU_TRAINER_IMAGE", "OPEN_RL_TPU_SAMPLER_IMAGE"}}
+        with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, {**env, **overrides}, clear=True):
+          manager.ensure("job-tpu", "trainer")
+          manager.ensure("job-tpu", "sampler")
+        trainer, sampler = api.created
+        self.assertEqual(trainer["spec"]["template"]["spec"]["containers"][0]["image"], "ghcr.io/openrl-dev/openrl/tpu-trainer:latest")
+        self.assertEqual(sampler["spec"]["template"]["spec"]["containers"][0]["image"], "ghcr.io/openrl-dev/openrl/tpu-sampler:latest")
 
   def test_an_fft_tpu_sampler_pod_uses_the_tpu_sampler_image(self) -> None:
     meta = {
@@ -795,14 +800,13 @@ class SchedulerModeTpuModelTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(trainer["spec"]["accelerator"]["type"], "TPU")
     self.assertEqual(trainer["spec"]["template"]["spec"]["containers"][0]["image"], "tpu-trainer:1")
 
-  async def test_a_missing_tpu_image_fails_the_request_by_name(self) -> None:
+  async def test_a_tpu_model_uses_the_default_tpu_trainer_image_when_unset(self) -> None:
     env = {k: v for k, v in os.environ.items() if k != "OPEN_RL_TPU_TRAINER_IMAGE"}
     with patch.dict(os.environ, env, clear=True):
-      api, store, request_id = await self.create_tpu_model({})
-    self.assertEqual(api.created, [])
-    future = store.futures_store[request_id]
-    self.assertEqual(future["type"], "RequestFailedResponse")
-    self.assertIn("OPEN_RL_TPU_TRAINER_IMAGE", future["error_message"])
+      api, _, _ = await self.create_tpu_model({})
+    (trainer,) = api.created
+    self.assertEqual(trainer["spec"]["accelerator"]["type"], "TPU")
+    self.assertEqual(trainer["spec"]["template"]["spec"]["containers"][0]["image"], "ghcr.io/openrl-dev/openrl/tpu-trainer:latest")
 
 
 if __name__ == "__main__":

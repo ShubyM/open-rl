@@ -152,7 +152,10 @@ push-images: require-gcp-project
 	docker push $(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG)
 	kubectl set image deployment/open-rl-api-server api-server=$(CLOUD_REGISTRY)/open-rl-api-server:$(IMAGE_TAG) 2>/dev/null || true
 	kubectl set image daemonset/open-rl-accel-timeslicer accel-timeslicer=$(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) 2>/dev/null || true
-	kubectl set env deployment/open-rl-api-server OPEN_RL_WORKER_IMAGE=$(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) 2>/dev/null || true
+	kubectl set env deployment/open-rl-api-server \
+	  OPEN_RL_WORKER_IMAGE=$(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) \
+	  OPEN_RL_TPU_TRAINER_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG) \
+	  OPEN_RL_TPU_SAMPLER_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-sampler:$(IMAGE_TAG) 2>/dev/null || true
 
 # --- Cloud Build ------------------------------------------------------------
 # Builds in GCP instead of locally: `gcloud builds submit` uploads only the
@@ -336,7 +339,7 @@ dashboard-apply:
 # Images published by .github/workflows/build-and-push.yml. The names must match
 # the manifests exactly or the pin silently does nothing.
 IMAGE_REPO     ?= ghcr.io/openrl-dev/openrl
-RELEASE_IMAGES ?= server api-server client scheduler
+RELEASE_IMAGES ?= server api-server client scheduler tpu-trainer tpu-sampler
 # Gitignored; the release job uploads everything in here.
 DIST_DIR       ?= dist
 # Optional storage class and size for the shared volume (open-rl-shared-pvc);
@@ -372,6 +375,7 @@ release-bundle:
 	@rm -rf $(DIST_DIR) && mkdir -p $(DIST_DIR)
 	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/lora VERSION=$(VERSION) > $(DIST_DIR)/openrl-lora.yaml
 	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/fft VERSION=$(VERSION) > $(DIST_DIR)/openrl-fft.yaml
+	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/tpu VERSION=$(VERSION) > $(DIST_DIR)/openrl-tpu.yaml
 	@$(MAKE) --no-print-directory skill-bundle VERSION=$(VERSION)
 	@cd $(DIST_DIR) && { command -v sha256sum >/dev/null && sha256sum *.yaml *.tar.gz || shasum -a 256 *.yaml *.tar.gz; } > checksums.sha256
 

@@ -197,9 +197,7 @@ def worker_container(worker: Worker) -> tuple[str, list[str]]:
       return image, ["python", "-u", *torchrun, "-m", TRAINER_MODULE]
     return image, ["python", "-u", "-m", TRAINER_MODULE]
   spec = worker.pod_spec
-  image = os.getenv(spec.image_env, spec.default_image)
-  if not image:
-    raise RuntimeError(f"{spec.image_env} is not set, so the API server has no image for this {worker.role}")
+  image = os.getenv(spec.image_env) or spec.default_image
   return image, ["uv", "run", "python", "-u", "-m", TRAINER_MODULE]
 
 
