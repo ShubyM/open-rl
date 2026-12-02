@@ -4,13 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -84,28 +85,18 @@ func claimNameFor(worker *openrlv1alpha1.Workload) string {
 // bytes because devices report fractional sizes (an 80GB A100 is ~79.65Gi)
 // and a floor rounded up to whole GiB could exceed the device. The ceiling
 // rounds up, which admits nothing new. There is no node selector; that is
-// kube-scheduler's call. The device class and CEL domain are the accelerator
-// type's.
-//
-// A type with a memory table matches devices by the table's attribute, since
-// they carry no capacity to compare. A TPU tier takes every matching chip on
-// the node: the TPU driver prepares no partial-node claim.
-func (r *WorkloadReconciler) buildClaim(claimName string, accel openrlv1alpha1.AcceleratorType, tiers []placement.Tier) *resourcev1.ResourceClaim {
-	devices := r.deviceConfig(accel)
+// kube-scheduler's call.
+func (r *WorkloadReconciler) buildClaim(claimName string, tiers []placement.Tier) *resourcev1.ResourceClaim {
 	subrequests := make([]resourcev1.DeviceSubRequest, len(tiers))
 	for i, tier := range tiers {
 		subrequests[i] = resourcev1.DeviceSubRequest{
 			Name:            tier.Name,
-			DeviceClassName: devices.class,
+			DeviceClassName: r.DeviceClass,
 			AllocationMode:  resourcev1.DeviceAllocationModeExactCount,
 			Count:           int64(tier.Count),
 			Selectors: []resourcev1.DeviceSelector{{
-				CEL: &resourcev1.CELDeviceSelector{Expression: tierBounds(devices, tier)},
+				CEL: &resourcev1.CELDeviceSelector{Expression: tierBounds(r.DeviceDriver, tier)},
 			}},
-		}
-		if accel == openrlv1alpha1.AcceleratorTypeTPU {
-			subrequests[i].AllocationMode = resourcev1.DeviceAllocationModeAll
-			subrequests[i].Count = 0
 		}
 	}
 
@@ -128,25 +119,11 @@ func (r *WorkloadReconciler) buildClaim(claimName string, accel openrlv1alpha1.A
 	}
 }
 
-// tierBounds is the CEL admitting the devices a tier was priced on. It sizes
-// a device as deviceMemory does: its own memory capacity when it has one, else
-// the table entry for its attribute. A table check is only emitted when some
-// table value lands in the tier's size bucket. The "in" guards keep a device
-// missing the key from failing evaluation, which would abort the allocation.
-func tierBounds(devices deviceConfig, tier placement.Tier) string {
-	capacity := fmt.Sprintf(`device.capacity["%s"].memory.compareTo(quantity("%d")) >= 0 && device.capacity["%s"].memory.compareTo(quantity("%dGi")) <= 0`,
-		devices.driver, tier.FloorBytes, devices.driver, placement.CeilGiB(tier.CeilingBytes))
-	values := devices.memoryTable.ValuesWithin(tier.FloorBytes, tier.CeilingBytes)
-	if len(values) == 0 {
-		return capacity
-	}
-	quoted := make([]string, len(values))
-	for i, value := range values {
-		quoted[i] = strconv.Quote(value)
-	}
-	attr := devices.memoryTable.Attribute
-	return fmt.Sprintf(`"memory" in device.capacity["%s"] ? (%s) : ("%s" in device.attributes["%s"] && device.attributes["%s"].%s in [%s])`,
-		devices.driver, capacity, attr, devices.driver, devices.driver, attr, strings.Join(quoted, ", "))
+// tierBounds is the CEL admitting the devices a tier was priced on: memory
+// capacity between the tier's floor and ceiling.
+func tierBounds(driver string, tier placement.Tier) string {
+	return fmt.Sprintf(`device.capacity["%s"].memory.compareTo(quantity("%d")) >= 0 && device.capacity["%s"].memory.compareTo(quantity("%dGi")) <= 0`,
+		driver, tier.FloorBytes, driver, placement.CeilGiB(tier.CeilingBytes))
 }
 
 // workerContainerName is the container in the template that consumes the
@@ -211,8 +188,9 @@ func validateTemplate(worker *openrlv1alpha1.Workload) error {
 // renderPod builds the worker pod: the spec's inline template for everything
 // knowable before placement, the controller's stamps for everything
 // placement decided. The template was already validated at the top of
-// place(), the only path here.
-func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference) (*corev1.Pod, error) {
+// place(), the only path here. A TPU worker has no claim: its pod requests
+// the chips of the given node shape.
+func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference, tpuShape *placement.Node) (*corev1.Pod, error) {
 	template := worker.Spec.Template.DeepCopy()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -223,14 +201,17 @@ func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName,
 		},
 		Spec: template.Spec,
 	}
-	attachClaim(pod, worker, claimName)
-	attachTimeSliceGroup(pod, worker, claimName)
-
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
 	}
+	if tpuShape != nil {
+		attachTPUChips(pod, worker, tpuShape)
+	} else {
+		attachClaim(pod, worker, claimName)
+		attachTimeSliceGroup(pod, worker, claimName)
+		pod.Labels[LabelClaim] = claimName
+	}
 	pod.Labels["app"] = "open-rl-" + string(worker.Spec.Role) + "-worker"
-	pod.Labels[LabelClaim] = claimName
 	// Label values cap at 63 characters and forbid dots; names do neither.
 	// Labels carry sanitized identities, env vars carry the full ones.
 	pod.Labels[LabelWorker] = sanitizeLabel(worker.Name)
@@ -310,6 +291,29 @@ func attachClaim(pod *corev1.Pod, worker *openrlv1alpha1.Workload, claimName str
 		if pod.Spec.Containers[i].Name == name {
 			pod.Spec.Containers[i].Resources.Claims = []corev1.ResourceClaim{{Name: podClaimName}}
 		}
+	}
+}
+
+// attachTPUChips requests every chip of the node shape on the worker
+// container and selects that shape's nodes. GKE admits a TPU pod only if it
+// names the accelerator and topology and requests all the chips of a node.
+func attachTPUChips(pod *corev1.Pod, worker *openrlv1alpha1.Workload, shape *placement.Node) {
+	pod.Spec.NodeSelector = maps.Clone(shape.Selector)
+	chips := *resource.NewQuantity(int64(shape.DeviceCount), resource.DecimalSI)
+	name := workerContainerName(worker)
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name != name {
+			continue
+		}
+		if c.Resources.Requests == nil {
+			c.Resources.Requests = corev1.ResourceList{}
+		}
+		if c.Resources.Limits == nil {
+			c.Resources.Limits = corev1.ResourceList{}
+		}
+		c.Resources.Requests[TPUResource] = chips
+		c.Resources.Limits[TPUResource] = chips
 	}
 }
 

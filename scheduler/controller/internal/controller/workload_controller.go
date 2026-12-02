@@ -33,7 +33,8 @@ import (
 
 // WorkloadReconciler turns Workload requests into ResourceClaims
 // and pods; the decision lives in internal/placement. Seat booking is
-// CAS-arbitrated on the ClaimLedger, so reconciles run concurrently.
+// CAS-arbitrated on the ClaimLedger, so reconciles run concurrently. A TPU
+// workload gets a pod and no claim.
 type WorkloadReconciler struct {
 	client.Client
 	Recorder record.EventRecorder
@@ -46,13 +47,10 @@ type WorkloadReconciler struct {
 	// domain its capacities live under. Distinct from DeviceClass in principle,
 	// identical for NVIDIA's driver.
 	DeviceDriver string
-	// TPUDeviceClass and TPUDeviceDriver are the same for TPU workloads; the
-	// two above serve GPU workloads. An empty driver means no TPU nodes.
-	TPUDeviceClass  string
-	TPUDeviceDriver string
-	// TPUDeviceMemoryTable sizes TPU chips, whose driver publishes no memory
-	// capacity.
-	TPUDeviceMemoryTable MemoryTable
+	// TPUMemory is the memory per TPU chip by the node's accelerator label.
+	// TPU workloads use no DRA: their pods request a node's chips from GKE's
+	// TPU device plugin.
+	TPUMemory map[string]int64
 	// RetryInterval is how often a worker that could not be placed is retried.
 	RetryInterval time.Duration
 	// PlacementTimeout is how long a worker may go unplaced before the request
@@ -166,6 +164,15 @@ func (r *WorkloadReconciler) place(ctx context.Context, worker *openrlv1alpha1.W
 		r.ensurePlacementClaim,
 		r.reconcilePlacementPod,
 		r.reportPlacement,
+	}
+	if request.Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
+		// No claim and no ledger seat: a TPU worker holds a whole node.
+		phases = []placementPhase{
+			r.validatePlacement,
+			r.resolvePlacementPod,
+			r.ensureTPUPod,
+			r.reportPlacement,
+		}
 	}
 	for _, phase := range phases {
 		outcome, err := phase(ctx, scope)
@@ -342,7 +349,7 @@ func (r *WorkloadReconciler) reconcilePlacementPod(ctx context.Context, scope *p
 	}
 
 	if scope.pod == nil {
-		if err := r.createPod(ctx, worker, scope.podName, scope.claimName, placement.PreferTightFit(scope.fleet, scope.request)); err != nil {
+		if err := r.createPod(ctx, worker, scope.podName, scope.claimName, placement.PreferTightFit(scope.fleet, scope.request), nil); err != nil {
 			return placementPhaseResult{}, err
 		}
 		return placementPhaseResult{done: true}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
@@ -353,6 +360,58 @@ func (r *WorkloadReconciler) reconcilePlacementPod(ctx context.Context, scope *p
 		})
 	}
 	return placementPhaseResult{}, nil
+}
+
+// ensureTPUPod creates a TPU worker's pod on the smallest node shape that
+// holds it. The pod requests every chip of a node of that shape through GKE's
+// TPU device plugin, and kube-scheduler finds a free one or leaves the pod
+// pending.
+func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
+	if scope.pod != nil {
+		return placementPhaseResult{}, nil
+	}
+	shape := tpuShape(scope.request, scope.fleet)
+	if shape == nil {
+		reason := placement.Explain(scope.request, scope.fleet, "")
+		if r.expired(scope.worker) {
+			return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "Unsatisfiable", reason)
+		}
+		return placementPhaseResult{done: true, result: ctrl.Result{RequeueAfter: r.RetryInterval}}, r.markPending(ctx, scope.worker, reason)
+	}
+	if err := r.createPod(ctx, scope.worker, scope.podName, "", nil, shape); err != nil {
+		return placementPhaseResult{}, err
+	}
+	return placementPhaseResult{done: true}, r.patchStatus(ctx, scope.worker, func(status *openrlv1alpha1.WorkloadStatus) {
+		status.Phase = openrlv1alpha1.PhasePlacing
+		status.PodName = scope.podName
+		status.Reason = "PodCreated"
+	})
+}
+
+// tpuShape is the smallest TPU node that holds the request, standing for
+// every node of its shape: least memory per chip, then fewest chips. Nil when
+// no node holds it.
+func tpuShape(request placement.Request, fleet *placement.Fleet) *placement.Node {
+	var best *placement.Node
+	for _, node := range fleet.Nodes {
+		if !node.Serves(request) || request.DevicesOn(node) == 0 {
+			continue
+		}
+		if best == nil || tpuShapeLess(node, best) {
+			best = node
+		}
+	}
+	return best
+}
+
+func tpuShapeLess(a, b *placement.Node) bool {
+	if a.DeviceMemoryBytes != b.DeviceMemoryBytes {
+		return a.DeviceMemoryBytes < b.DeviceMemoryBytes
+	}
+	if a.DeviceCount != b.DeviceCount {
+		return a.DeviceCount < b.DeviceCount
+	}
+	return a.Name < b.Name
 }
 
 func (r *WorkloadReconciler) reportPlacement(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
@@ -666,7 +725,7 @@ func (r *WorkloadReconciler) cutDedicatedClaim(ctx context.Context, worker *open
 	}
 	log.FromContext(ctx).Info("cutting a claim", "claim", name, "worker", worker.Name, "tiers", summary)
 
-	body := r.buildClaim(name, acceleratorType(worker), tiers)
+	body := r.buildClaim(name, tiers)
 	// The ledger owns the claim. Retirement still deletes the ledger first --
 	// its absence stays the tombstone joiners honor -- and if the controller
 	// crashes before the follow-up claim delete, garbage collection finishes
@@ -695,8 +754,8 @@ func tierSummary(tiers []placement.Tier) string {
 	return strings.Join(names, "|")
 }
 
-func (r *WorkloadReconciler) createPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference) error {
-	pod, err := r.renderPod(worker, podName, claimName, prefs)
+func (r *WorkloadReconciler) createPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference, tpuShape *placement.Node) error {
+	pod, err := r.renderPod(worker, podName, claimName, prefs, tpuShape)
 	if err != nil {
 		// Record the failure, then still return the error: a nil return here
 		// would read as "pod created" and nothing would retry the render.
@@ -743,7 +802,7 @@ func (r *WorkloadReconciler) reportPod(ctx context.Context, worker *openrlv1alph
 		}
 	}
 	var uuids []string
-	if node != "" && len(worker.Status.GPUUUIDs) == 0 {
+	if node != "" && claimName != "" && len(worker.Status.GPUUUIDs) == 0 {
 		var err error
 		if uuids, err = r.gpuUUIDs(ctx, claimName); err != nil {
 			return err
@@ -763,7 +822,11 @@ func (r *WorkloadReconciler) reportPod(ctx context.Context, worker *openrlv1alph
 			status.MemoryPerDevice = gibQuantity(requestFrom(worker).PerDeviceBytes(claim.DeviceCount))
 		}
 		if phase == openrlv1alpha1.PhaseRunning {
-			setCondition(status, metav1.ConditionTrue, "Placed", "worker is running on "+claimName)
+			on := claimName
+			if on == "" {
+				on = "node " + node
+			}
+			setCondition(status, metav1.ConditionTrue, "Placed", "worker is running on "+on)
 		}
 	})
 }
