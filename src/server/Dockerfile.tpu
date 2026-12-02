@@ -54,10 +54,11 @@ RUN uv sync --frozen --extra tpu --extra cluster
 # `python -u -m server.training_requests_processor` like any other image.
 # TORCH_DEVICE_BACKEND_AUTOLOAD stays unset: torch_tpu only registers its
 # device with autoload on. TORCH_TPU_DEFER_AND_FUSE selects torch_tpu's fused
-# eager mode, which runs the training step about twice as fast as the default.
+# eager mode, which runs the training step about twice as fast as the default,
+# and lives in the image rather than PodSpec.env so the TPU worker ConfigMap
+# can override it. OPEN_RL_DEVICE=tpu is set on the pod spec by the API server.
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONPATH="/app/src:/app:$PYTHONPATH" \
-    OPEN_RL_DEVICE=tpu \
     TORCH_TPU_DEFER_AND_FUSE=1
 
 CMD ["uv", "run", "python", "-u", "-m", "server.training_requests_processor"]

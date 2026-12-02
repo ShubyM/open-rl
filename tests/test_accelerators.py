@@ -20,12 +20,6 @@ class AcceleratorForTest(unittest.TestCase):
     self.assertEqual(meta.accelerator_for("trainer"), "tpu")
     self.assertEqual(meta.accelerator_for("sampler"), "gpu")
 
-  def test_a_record_with_a_preference_list_reads_as_its_first_entry(self) -> None:
-    meta = TrainingModelMetadata(base_model="m", trainer_accel_prefs=["tpu", "gpu"], sampler_accel_prefs=["gpu", "tpu"])
-    self.assertEqual((meta.trainer_accel_prefs, meta.sampler_accel_prefs), ("tpu", "gpu"))
-    with self.assertRaises(ValueError):
-      TrainingModelMetadata(base_model="m", trainer_accel_prefs=[])
-
   def test_defaults_to_gpu(self) -> None:
     meta = TrainingModelMetadata(base_model="m")
     self.assertEqual((meta.accelerator_for("trainer"), meta.accelerator_for("sampler")), ("gpu", "gpu"))
@@ -76,7 +70,7 @@ class PodSpecTest(unittest.TestCase):
     self.assertEqual((spec.image_env, spec.default_image), ("OPEN_RL_TPU_TRAINER_IMAGE", None))
     self.assertEqual((spec.toleration_key, spec.workload_type), ("google.com/tpu", "TPU"))
     self.assertEqual(spec.env_configmap_env, "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP")
-    self.assertEqual(spec.env, {"OPEN_RL_DEVICE": "tpu", "TORCH_TPU_DEFER_AND_FUSE": "1"})
+    self.assertEqual(spec.env, {"OPEN_RL_DEVICE": "tpu"})
     self.assertEqual(spec.volumes, [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}])
     self.assertEqual(spec.volume_mounts, [{"name": "dshm", "mountPath": "/dev/shm"}])
 

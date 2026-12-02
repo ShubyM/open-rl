@@ -58,7 +58,7 @@ REDIS_URL=redis://127.0.0.1:6379/0 VLLM_ARCHITECTURE_OVERRIDE=Gemma4ForCausalLM 
 | --- | --- | --- |
 | `OPEN_RL_TMP_DIR` | `/tmp/open-rl` | Root directory for adapter snapshots under `peft/` and saved states under `checkpoints/`. Required with `OPEN_RL_WORKER_MANAGER=scheduler`, set to the shared volume every worker pod mounts. |
 | `OPEN_RL_TRAIN_TOKEN_BUDGET` | `auto` | Maximum `batch_size * max_sequence_length` for padded trainer chunks inside one `forward_backward` request. `auto` uses the smaller of 16384 and the tokens whose activations fit in half of the free device memory, read at each request; on TPU the memory probe is skipped and `auto` is 16384. A number is used as given; `0` runs one datum per pass. |
-| `OPEN_RL_DEVICE` | unset | Torch device for the trainer: `cuda`, `mps`, `cpu` or `tpu`. Unset picks the first available of `cuda`, `mps` and `cpu`. `tpu` is never picked automatically, and needs the `torch_tpu` package on a host with TPU chips; the TPU trainer image and the API server set it on TPU trainer pods. |
+| `OPEN_RL_DEVICE` | unset | Torch device for the trainer: `cuda`, `mps`, `cpu` or `tpu`. Unset picks the first available of `cuda`, `mps` and `cpu`. `tpu` is never picked automatically, and needs the `torch_tpu` package on a host with TPU chips; the API server sets it on TPU trainer pods. |
 | `TRAINER_CUDA_VISIBLE_DEVICES`, `SAMPLER_CUDA_VISIBLE_DEVICES` | unset | GPUs given to the trainer and sampler worker processes the local worker manager launches. |
 
 ## Worker manager
@@ -120,9 +120,10 @@ and a `tpu` trainer with the `automodel` trainer backend. A full fine-tuning
 model with a `tpu` sampler always syncs weights with `openrl.weight_sync=full`:
 the TPU sampler reloads the whole checkpoint, since sparse deltas cannot patch
 its transposed weights. A job's own trainer image can run on TPU if it includes
-`torch_tpu`. TPU trainer pods run torch_tpu's fused eager mode
+`torch_tpu`. The TPU trainer image sets torch_tpu's fused eager mode
 (`TORCH_TPU_DEFER_AND_FUSE=1`), which runs a training step about twice as fast
-as the default op-by-op mode. TPU worker pods keep the programs torch_tpu
+as the default op-by-op mode and can be overridden via the TPU worker ConfigMap.
+TPU worker pods keep the programs torch_tpu
 compiles under `torchtpu-cache/` in `OPEN_RL_TMP_DIR`, so a trainer or sampler
 that meets a shape an earlier pod compiled loads the program instead of
 compiling it again. TPU samplers also share vLLM's compile cache under

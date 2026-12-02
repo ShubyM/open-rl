@@ -3,9 +3,9 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from server.accelerators import Accelerator
 from server.store import StateStore
@@ -34,11 +34,6 @@ class WeightSyncConfig:
     return cls(strategy=strategy)
 
 
-def first_accelerator(value: Any) -> Any:
-  """Records written while the setting was a preference list hold the entry that was used, first."""
-  return value[0] if isinstance(value, list) and value else value
-
-
 class TrainingModelMetadata(BaseModel):
   # Preserve fields written by other server versions when updating a record.
   model_config = ConfigDict(extra="allow")
@@ -53,8 +48,8 @@ class TrainingModelMetadata(BaseModel):
   exclusive: bool = False
   trainer_backend: str = "pytorch"
   # Set once when the model is created. Records from before these fields ran on GPU.
-  trainer_accel_prefs: Annotated[Accelerator, BeforeValidator(first_accelerator)] = "gpu"
-  sampler_accel_prefs: Annotated[Accelerator, BeforeValidator(first_accelerator)] = "gpu"
+  trainer_accel_prefs: Accelerator = "gpu"
+  sampler_accel_prefs: Accelerator = "gpu"
   # Records from before the rename hold it as trainer_gpus.
   trainer_device_count: int = Field(default=1, validation_alias=AliasChoices("trainer_device_count", "trainer_gpus"))
   trainer_cp: int = 1
