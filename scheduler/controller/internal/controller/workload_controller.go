@@ -124,6 +124,9 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	request := requestFrom(&worker)
+	if request.Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
+		return r.placeTPU(ctx, &worker, request, fleet)
+	}
 	request.MaxSeats = r.MaxSeatsPerClaim
 	return r.place(ctx, &worker, request, fleet)
 }
@@ -164,15 +167,6 @@ func (r *WorkloadReconciler) place(ctx context.Context, worker *openrlv1alpha1.W
 		r.ensurePlacementClaim,
 		r.reconcilePlacementPod,
 		r.reportPlacement,
-	}
-	if request.Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
-		// No claim and no ledger seat: a TPU worker holds a whole node.
-		phases = []placementPhase{
-			r.validatePlacement,
-			r.resolvePlacementPod,
-			r.ensureTPUPod,
-			r.reportPlacement,
-		}
 	}
 	for _, phase := range phases {
 		outcome, err := phase(ctx, scope)
@@ -349,7 +343,7 @@ func (r *WorkloadReconciler) reconcilePlacementPod(ctx context.Context, scope *p
 	}
 
 	if scope.pod == nil {
-		if err := r.createPod(ctx, worker, scope.podName, scope.claimName, placement.PreferTightFit(scope.fleet, scope.request), nil); err != nil {
+		if err := r.createPod(ctx, worker, scope.podName, scope.claimName, placement.PreferTightFit(scope.fleet, scope.request)); err != nil {
 			return placementPhaseResult{}, err
 		}
 		return placementPhaseResult{done: true}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
@@ -360,58 +354,6 @@ func (r *WorkloadReconciler) reconcilePlacementPod(ctx context.Context, scope *p
 		})
 	}
 	return placementPhaseResult{}, nil
-}
-
-// ensureTPUPod creates a TPU worker's pod on the smallest node shape that
-// holds it. The pod requests every chip of a node of that shape through GKE's
-// TPU device plugin, and kube-scheduler finds a free one or leaves the pod
-// pending.
-func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
-	if scope.pod != nil {
-		return placementPhaseResult{}, nil
-	}
-	shape := tpuShape(scope.request, scope.fleet)
-	if shape == nil {
-		reason := placement.Explain(scope.request, scope.fleet, "")
-		if r.expired(scope.worker) {
-			return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "Unsatisfiable", reason)
-		}
-		return placementPhaseResult{done: true, result: ctrl.Result{RequeueAfter: r.RetryInterval}}, r.markPending(ctx, scope.worker, reason)
-	}
-	if err := r.createPod(ctx, scope.worker, scope.podName, "", nil, shape); err != nil {
-		return placementPhaseResult{}, err
-	}
-	return placementPhaseResult{done: true}, r.patchStatus(ctx, scope.worker, func(status *openrlv1alpha1.WorkloadStatus) {
-		status.Phase = openrlv1alpha1.PhasePlacing
-		status.PodName = scope.podName
-		status.Reason = "PodCreated"
-	})
-}
-
-// tpuShape is the smallest TPU node that holds the request, standing for
-// every node of its shape: least memory per chip, then fewest chips. Nil when
-// no node holds it.
-func tpuShape(request placement.Request, fleet *placement.Fleet) *placement.Node {
-	var best *placement.Node
-	for _, node := range fleet.Nodes {
-		if !node.Serves(request) || request.DevicesOn(node) == 0 {
-			continue
-		}
-		if best == nil || tpuShapeLess(node, best) {
-			best = node
-		}
-	}
-	return best
-}
-
-func tpuShapeLess(a, b *placement.Node) bool {
-	if a.DeviceMemoryBytes != b.DeviceMemoryBytes {
-		return a.DeviceMemoryBytes < b.DeviceMemoryBytes
-	}
-	if a.DeviceCount != b.DeviceCount {
-		return a.DeviceCount < b.DeviceCount
-	}
-	return a.Name < b.Name
 }
 
 func (r *WorkloadReconciler) reportPlacement(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
@@ -754,8 +696,13 @@ func tierSummary(tiers []placement.Tier) string {
 	return strings.Join(names, "|")
 }
 
-func (r *WorkloadReconciler) createPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference, tpuShape *placement.Node) error {
-	pod, err := r.renderPod(worker, podName, claimName, prefs, tpuShape)
+func (r *WorkloadReconciler) createPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference) error {
+	pod, err := r.renderPod(worker, podName, claimName, prefs)
+	return r.submitPod(ctx, worker, podName, pod, err)
+}
+
+// submitPod creates a rendered pod, or records why it could not be rendered.
+func (r *WorkloadReconciler) submitPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName string, pod *corev1.Pod, err error) error {
 	if err != nil {
 		// Record the failure, then still return the error: a nil return here
 		// would read as "pod created" and nothing would retry the render.

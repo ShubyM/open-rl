@@ -4,14 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"regexp"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -188,9 +186,21 @@ func validateTemplate(worker *openrlv1alpha1.Workload) error {
 // renderPod builds the worker pod: the spec's inline template for everything
 // knowable before placement, the controller's stamps for everything
 // placement decided. The template was already validated at the top of
-// place(), the only path here. A TPU worker has no claim: its pod requests
-// the chips of the given node shape.
-func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference, tpuShape *placement.Node) (*corev1.Pod, error) {
+// place(), the only path here.
+func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference) (*corev1.Pod, error) {
+	pod, err := r.basePod(worker, podName, prefs)
+	if err != nil {
+		return nil, err
+	}
+	attachClaim(pod, worker, claimName)
+	attachTimeSliceGroup(pod, worker, claimName)
+	pod.Labels[LabelClaim] = claimName
+	return pod, nil
+}
+
+// basePod is the worker pod before it is given an accelerator: the inline
+// template, the identity labels, the node affinity and the owner reference.
+func (r *WorkloadReconciler) basePod(worker *openrlv1alpha1.Workload, podName string, prefs []placement.NodePreference) (*corev1.Pod, error) {
 	template := worker.Spec.Template.DeepCopy()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -203,13 +213,6 @@ func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName,
 	}
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
-	}
-	if tpuShape != nil {
-		attachTPUChips(pod, worker, tpuShape)
-	} else {
-		attachClaim(pod, worker, claimName)
-		attachTimeSliceGroup(pod, worker, claimName)
-		pod.Labels[LabelClaim] = claimName
 	}
 	pod.Labels["app"] = "open-rl-" + string(worker.Spec.Role) + "-worker"
 	// Label values cap at 63 characters and forbid dots; names do neither.
@@ -291,29 +294,6 @@ func attachClaim(pod *corev1.Pod, worker *openrlv1alpha1.Workload, claimName str
 		if pod.Spec.Containers[i].Name == name {
 			pod.Spec.Containers[i].Resources.Claims = []corev1.ResourceClaim{{Name: podClaimName}}
 		}
-	}
-}
-
-// attachTPUChips requests every chip of the node shape on the worker
-// container and selects that shape's nodes. GKE admits a TPU pod only if it
-// names the accelerator and topology and requests all the chips of a node.
-func attachTPUChips(pod *corev1.Pod, worker *openrlv1alpha1.Workload, shape *placement.Node) {
-	pod.Spec.NodeSelector = maps.Clone(shape.Selector)
-	chips := *resource.NewQuantity(int64(shape.DeviceCount), resource.DecimalSI)
-	name := workerContainerName(worker)
-	for i := range pod.Spec.Containers {
-		c := &pod.Spec.Containers[i]
-		if c.Name != name {
-			continue
-		}
-		if c.Resources.Requests == nil {
-			c.Resources.Requests = corev1.ResourceList{}
-		}
-		if c.Resources.Limits == nil {
-			c.Resources.Limits = corev1.ResourceList{}
-		}
-		c.Resources.Requests[TPUResource] = chips
-		c.Resources.Limits[TPUResource] = chips
 	}
 }
 

@@ -40,14 +40,6 @@ const (
 	NodeLabelSampler = "openrl.io/sampler"
 )
 
-// What GKE's TPU device plugin puts on a TPU node: the chips as an extended
-// resource, and the two labels a pod requesting them must select.
-const (
-	TPUResource             corev1.ResourceName = "google.com/tpu"
-	NodeLabelTPUAccelerator                     = "cloud.google.com/gke-tpu-accelerator"
-	NodeLabelTPUTopology                        = "cloud.google.com/gke-tpu-topology"
-)
-
 var nodeRoleLabel = map[openrlv1alpha1.WorkerRole]string{
 	openrlv1alpha1.RoleTrainer: NodeLabelTrainer,
 	openrlv1alpha1.RoleSampler: NodeLabelSampler,
@@ -194,33 +186,6 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 		pools[node.Name] = pool
 	}
 	return pools
-}
-
-// tpuPool describes a node served by GKE's TPU device plugin, or nil for a
-// node with no TPU chips. The chip count is the node's allocatable TPU
-// resource and the memory per chip is the table's entry for the accelerator
-// label; an accelerator the table lacks still counts, but sizes nothing. The
-// selector is what a pod must name to be admitted onto this node shape.
-func tpuPool(node *corev1.Node, memory map[string]int64) *placement.Node {
-	chips := node.Status.Allocatable[TPUResource]
-	if chips.IsZero() {
-		return nil
-	}
-	accelerator := node.Labels[NodeLabelTPUAccelerator]
-	selector := map[string]string{}
-	for _, label := range []string{NodeLabelTPUAccelerator, NodeLabelTPUTopology} {
-		if value, ok := node.Labels[label]; ok {
-			selector[label] = value
-		}
-	}
-	return &placement.Node{
-		Name:              node.Name,
-		Type:              string(openrlv1alpha1.AcceleratorTypeTPU),
-		Product:           accelerator,
-		DeviceCount:       int(chips.Value()),
-		DeviceMemoryBytes: memory[accelerator],
-		Selector:          selector,
-	}
 }
 
 // productOf is the device's product label for messages: NVIDIA's productName.
