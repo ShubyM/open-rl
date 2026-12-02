@@ -14,7 +14,6 @@ substitutions:
   _IMAGE: '' # Fully-qualified repository, e.g. gcr.io/my-project/open-rl-api-server
   _DOCKERFILE: '' # Path to the Dockerfile, relative to the repo root
   _TAG: '' # Immutable tag for this build
-  _BASE_IMAGE: '' # Base image for Dockerfiles that take a BASE_IMAGE build arg
 
 options:
   # The CUDA server image needs both the CPU and the disk; the slim API server
@@ -43,7 +42,6 @@ steps:
       - buildx
       - build
       - --file=${_DOCKERFILE}
-      - --build-arg=BASE_IMAGE=${_BASE_IMAGE}
       # The API server reports this tag as its version.
       - --build-arg=OPEN_RL_VERSION=${_TAG}
       - --tag=${_IMAGE}:${_TAG}

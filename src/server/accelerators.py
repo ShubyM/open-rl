@@ -51,8 +51,9 @@ def pod_spec(accelerator: Accelerator, role: str) -> PodSpec:
   # it for its own shared memory too.
   shm = [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}]
   shm_mounts = [{"name": "dshm", "mountPath": "/dev/shm"}]
-  # The trainer runs torch_tpu's fused eager mode, which runs a training step
-  # about twice as fast as the default op-by-op mode.
+  # OPEN_RL_DEVICE stays on the pod spec so custom user trainer images also
+  # pick TPU; TORCH_TPU_DEFER_AND_FUSE defaults in Dockerfile.tpu so the
+  # worker ConfigMap (envFrom) can override it.
   if role == "trainer":
     return PodSpec(
       "OPEN_RL_TPU_TRAINER_IMAGE",
@@ -60,7 +61,7 @@ def pod_spec(accelerator: Accelerator, role: str) -> PodSpec:
       "google.com/tpu",
       "TPU",
       "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP",
-      env={"OPEN_RL_DEVICE": "tpu", "TORCH_TPU_DEFER_AND_FUSE": "1"},
+      env={"OPEN_RL_DEVICE": "tpu"},
       volumes=shm,
       volume_mounts=shm_mounts,
     )

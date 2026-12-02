@@ -15,5 +15,3 @@ __pycache__
 huggingface
 *.log
 .system_generated
-# torch_tpu wheel; only src/server/Dockerfile.tpu.dockerignore lets it in.
-wheels

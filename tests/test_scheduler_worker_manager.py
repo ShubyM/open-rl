@@ -169,7 +169,7 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertEqual(env["OPEN_RL_FINE_TUNING_TYPE"], "full")
     self.assertEqual(env["OPEN_RL_WORKLOAD_ID"], worker["metadata"]["name"])
 
-  def test_each_worker_is_sized_for_its_roles_first_accelerator(self) -> None:
+  def test_each_worker_is_sized_for_its_roles_accelerator(self) -> None:
     meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": "tpu", "sampler_accel_prefs": "gpu"}
     s = self.store_with("job-tpu", meta)
     with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, {"OPEN_RL_TPU_TRAINER_IMAGE": "tpu-trainer:1"}):
@@ -232,6 +232,8 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertEqual(container["image"], "tpu-trainer:1")
     self.assertEqual(container["command"], ["uv", "run", "python", "-u", "-m", "server.training_requests_processor"])
     self.assertEqual(env["OPEN_RL_DEVICE"], "tpu")
+    # Stays in Dockerfile.tpu so OPEN_RL_TPU_WORKER_ENV_CONFIGMAP (envFrom) can override it.
+    self.assertNotIn("TORCH_TPU_DEFER_AND_FUSE", env)
     self.assertEqual(container["resources"], fp.resources)
     self.assertEqual(template_spec["tolerations"], [{"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"}])
     self.assertIn({"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}, template_spec["volumes"])
@@ -355,7 +357,7 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertNotIn("VLLM_CACHE_ROOT", envs["trainer"])
 
   def test_tpu_workers_keep_the_torch_tpu_compile_cache_on_the_shared_volume(self) -> None:
-    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": ["tpu"], "sampler_accel_prefs": ["tpu"]}
+    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": "tpu", "sampler_accel_prefs": "tpu"}
     s = self.store_with("job-tpu", meta)
     images = {"OPEN_RL_TPU_TRAINER_IMAGE": "tpu-trainer:1", "OPEN_RL_TPU_SAMPLER_IMAGE": "tpu-sampler:1"}
     with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, images):
