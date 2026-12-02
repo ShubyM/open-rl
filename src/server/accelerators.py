@@ -34,7 +34,7 @@ class PodSpec:
   """What a scheduler-mode worker pod needs for its accelerator."""
 
   image_env: str
-  default_image: str | None  # None: the image env var must be set
+  default_image: str
   toleration_key: str
   workload_type: str | None  # None leaves the Workload CRD's default, GPU
   env_configmap_env: str  # names an optional ConfigMap of worker env vars
@@ -56,7 +56,7 @@ def pod_spec(accelerator: Accelerator, role: str) -> PodSpec:
   if role == "trainer":
     return PodSpec(
       "OPEN_RL_TPU_TRAINER_IMAGE",
-      None,
+      "ghcr.io/openrl-dev/openrl/tpu-trainer:latest",
       "google.com/tpu",
       "TPU",
       "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP",
@@ -66,7 +66,7 @@ def pod_spec(accelerator: Accelerator, role: str) -> PodSpec:
     )
   return PodSpec(
     "OPEN_RL_TPU_SAMPLER_IMAGE",
-    None,
+    "ghcr.io/openrl-dev/openrl/tpu-sampler:latest",
     "google.com/tpu",
     "TPU",
     "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP",

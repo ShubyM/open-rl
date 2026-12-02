@@ -172,7 +172,7 @@ class ApiServerInlineWorkerLaunchTest(unittest.IsolatedAsyncioTestCase):
 
   async def test_ensure_sampler_launched_fails_with_the_launch_error(self) -> None:
     def refuse(model_id: str, role: str) -> None:
-      raise RuntimeError("OPEN_RL_TPU_SAMPLER_IMAGE is not set")
+      raise RuntimeError("workload create failed")
 
     with (
       patch.dict("os.environ", {"SAMPLING_BACKEND": "vllm"}),
@@ -181,7 +181,7 @@ class ApiServerInlineWorkerLaunchTest(unittest.IsolatedAsyncioTestCase):
     ):
       await api_server.ensure_sampler_launched("model-x")
     self.assertEqual(caught.exception.status_code, 500)
-    self.assertIn("OPEN_RL_TPU_SAMPLER_IMAGE is not set", caught.exception.detail)
+    self.assertIn("workload create failed", caught.exception.detail)
 
   async def test_an_rl_job_starts_the_sampler_with_the_trainer(self) -> None:
     with patch.dict("os.environ", {"OPEN_RL_ENABLE_FFT": "true", "SAMPLING_BACKEND": "vllm"}):

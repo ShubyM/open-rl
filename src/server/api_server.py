@@ -699,8 +699,8 @@ async def launch_worker_and_enqueue(command: Command, start_sampler: bool = Fals
 
 
 async def ensure_sampler_launched(model_id: str) -> None:
-  # Fail the request with the reason, e.g. a missing image env var, instead of
-  # letting create_sampling_session wait out the ready timeout.
+  # Fail the request with the launch error instead of letting
+  # create_sampling_session wait out the ready timeout.
   if worker_manager is not None and get_sampler_backend() == "vllm":
     try:
       await asyncio.to_thread(worker_manager.ensure, model_id, "sampler")

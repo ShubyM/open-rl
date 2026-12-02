@@ -140,8 +140,8 @@ In scheduler mode these variables on the API server set up the worker pods:
 
 | Env var | Default | What it does |
 | --- | --- | --- |
-| `OPEN_RL_TPU_TRAINER_IMAGE` | unset | Image for TPU trainer pods, built from `src/server/Dockerfile.tpu`. A TPU trainer fails to start without it. The `k8s/deploy/tpu` overlay sets it from the `open-rl-images` ConfigMap. |
-| `OPEN_RL_TPU_SAMPLER_IMAGE` | unset | Image for TPU sampler pods, built from `src/server/Dockerfile.tpu_sampler`, for both LoRA and full fine-tuning. A TPU sampler fails to start without it. Set by the same overlay. |
+| `OPEN_RL_TPU_TRAINER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-trainer:latest` | Image for TPU trainer pods, built from `src/server/Dockerfile.tpu`. The `k8s/deploy/tpu` overlay pins it through the `open-rl-images` ConfigMap. |
+| `OPEN_RL_TPU_SAMPLER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-sampler:latest` | Image for TPU sampler pods, built from `src/server/Dockerfile.tpu_sampler`, for both LoRA and full fine-tuning. Pinned by the same overlay. |
 | `OPEN_RL_GPU_WORKER_ENV_CONFIGMAP` | unset | ConfigMap whose entries become env vars on GPU worker pods. |
 | `OPEN_RL_TPU_WORKER_ENV_CONFIGMAP` | unset | ConfigMap whose entries become env vars on TPU worker pods: `VLLM_MAX_MODEL_LEN`, `VLLM_MAX_NUM_SEQS`, `OPEN_RL_TRAIN_TOKEN_BUDGET` and `VLLM_GPU_MEMORY_UTILIZATION` are the usual ones. Pods read it when they are created. |
 

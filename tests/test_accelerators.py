@@ -73,7 +73,7 @@ class PodSpecTest(unittest.TestCase):
 
   def test_tpu_trainer(self) -> None:
     spec = pod_spec("tpu", "trainer")
-    self.assertEqual((spec.image_env, spec.default_image), ("OPEN_RL_TPU_TRAINER_IMAGE", None))
+    self.assertEqual((spec.image_env, spec.default_image), ("OPEN_RL_TPU_TRAINER_IMAGE", "ghcr.io/openrl-dev/openrl/tpu-trainer:latest"))
     self.assertEqual((spec.toleration_key, spec.workload_type), ("google.com/tpu", "TPU"))
     self.assertEqual(spec.env_configmap_env, "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP")
     self.assertEqual(spec.env, {"OPEN_RL_DEVICE": "tpu", "TORCH_TPU_DEFER_AND_FUSE": "1"})
@@ -82,7 +82,7 @@ class PodSpecTest(unittest.TestCase):
 
   def test_tpu_sampler(self) -> None:
     spec = pod_spec("tpu", "sampler")
-    self.assertEqual((spec.image_env, spec.default_image), ("OPEN_RL_TPU_SAMPLER_IMAGE", None))
+    self.assertEqual((spec.image_env, spec.default_image), ("OPEN_RL_TPU_SAMPLER_IMAGE", "ghcr.io/openrl-dev/openrl/tpu-sampler:latest"))
     self.assertEqual((spec.toleration_key, spec.workload_type), ("google.com/tpu", "TPU"))
     self.assertEqual(spec.env_configmap_env, "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP")
     self.assertEqual(spec.env, {})
