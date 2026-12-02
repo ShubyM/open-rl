@@ -259,8 +259,6 @@ refused.
   machine types avoid the waste.
 - **Free-node tracking.** The scheduler picks a node shape without knowing
   which nodes are busy (section 4).
-- **GKE only.** TPU nodes are read through the resource and labels GKE puts
-  on them.
 - **Time-sliced full fine-tuning.** The GPU time slicer checkpoints CUDA
   processes; nothing equivalent exists for the TPU runtime.
 - **Delta weight sync on TPU.** Blocked by the transposed layout.
