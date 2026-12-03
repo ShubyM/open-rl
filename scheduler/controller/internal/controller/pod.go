@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +35,16 @@ const (
 
 // The name the pod and the claim agree to call the allocation.
 const podClaimName = "gpu"
+
+// Standard Kueue pod labels and annotations for queueing and PodGroup gang
+// admission. retriable-in-group="false" tells Kueue to release the PodGroup
+// finalizer and finish the Workload automatically once pods terminate.
+const (
+	kueueQueueLabel             = "kueue.x-k8s.io/queue-name"
+	kueuePodGroupLabel          = "kueue.x-k8s.io/pod-group-name"
+	kueuePodGroupTotalCountAnno = "kueue.x-k8s.io/pod-group-total-count"
+	kueuePodGroupRetriableAnno  = "kueue.x-k8s.io/retriable-in-group"
+)
 
 // labelUnsafe matches everything a DNS-1123 label value may not contain.
 var labelUnsafe = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -124,7 +135,7 @@ func (r *WorkloadReconciler) buildClaim(claimName string, tiers []placement.Tier
 
 // buildClaimTemplate builds a GA DRA ResourceClaimTemplate for an exclusive
 // workload. Core Kubernetes instantiates the Pod-owned ResourceClaim and GCs
-// it when the pod terminates.
+// it when the pod terminates; Kueue DRA inspects templates natively.
 func (r *WorkloadReconciler) buildClaimTemplate(worker *openrlv1alpha1.Workload, name string, tiers []placement.Tier) (*resourcev1.ResourceClaimTemplate, error) {
 	tmpl := &resourcev1.ResourceClaimTemplate{
 		ObjectMeta: metav1.ObjectMeta{
@@ -222,9 +233,13 @@ func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName,
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
 	}
+	if worker.Spec.PriorityClassName != "" {
+		pod.Spec.PriorityClassName = worker.Spec.PriorityClassName
+	}
 	if useTemplate {
 		attachClaimTemplate(pod, worker, claimName)
 		delete(pod.Labels, LabelClaim)
+		attachKueueMetadata(pod, worker)
 	} else {
 		attachClaim(pod, worker, claimName)
 		attachTimeSliceGroup(pod, worker, claimName)
@@ -324,6 +339,26 @@ func attachWorkerContainerClaim(pod *corev1.Pod, worker *openrlv1alpha1.Workload
 		if pod.Spec.Containers[i].Name == name {
 			pod.Spec.Containers[i].Resources.Claims = []corev1.ResourceClaim{{Name: podClaimName}}
 		}
+	}
+}
+
+// attachKueueMetadata stamps optional queue and PodGroup metadata onto an
+// exclusive pod.
+func attachKueueMetadata(pod *corev1.Pod, worker *openrlv1alpha1.Workload) {
+	if worker.Spec.QueueName == "" {
+		return
+	}
+	if pod.Labels == nil {
+		pod.Labels = map[string]string{}
+	}
+	pod.Labels[kueueQueueLabel] = worker.Spec.QueueName
+	if worker.Spec.PodGroup != "" {
+		pod.Labels[kueuePodGroupLabel] = worker.Spec.PodGroup
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		pod.Annotations[kueuePodGroupTotalCountAnno] = strconv.Itoa(int(worker.Spec.PodGroupSize))
+		pod.Annotations[kueuePodGroupRetriableAnno] = "false"
 	}
 }
 
