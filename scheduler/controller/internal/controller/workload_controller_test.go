@@ -275,6 +275,11 @@ func envOf(container corev1.Container, name string) string {
 // the generated ResourceClaim just like kube-controller-manager does.
 func allocateClaim(t *testing.T, r *WorkloadReconciler, name string) {
 	t.Helper()
+	allocateClaimOn(t, r, name, testNode, "gpu-0")
+}
+
+func allocateClaimOn(t *testing.T, r *WorkloadReconciler, name, node, device string) {
+	t.Helper()
 	var claim resourcev1.ResourceClaim
 	err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &claim)
 	if apierrors.IsNotFound(err) {
@@ -318,12 +323,12 @@ func allocateClaim(t *testing.T, r *WorkloadReconciler, name string) {
 		// only single-device claims are joinable.
 		Devices: resourcev1.DeviceAllocationResult{
 			Results: []resourcev1.DeviceRequestAllocationResult{{
-				Request: podClaimName, Driver: testDriver, Pool: testNode, Device: "gpu-0",
+				Request: podClaimName, Driver: testDriver, Pool: node, Device: device,
 			}},
 		},
 		NodeSelector: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
 			MatchFields: []corev1.NodeSelectorRequirement{{
-				Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{testNode},
+				Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{node},
 			}},
 		}}},
 	}
@@ -333,22 +338,26 @@ func allocateClaim(t *testing.T, r *WorkloadReconciler, name string) {
 }
 
 // requiresNodeLabels reports whether some affinity term demands exactly these
-// label keys set to "true".
+// label keys set to "true" (ignoring the separate-pool openrl.io/kueue exclusion).
 func requiresNodeLabels(pod *corev1.Pod, keys ...string) bool {
 	if pod.Spec.Affinity == nil || pod.Spec.Affinity.NodeAffinity == nil ||
 		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
 		return false
 	}
 	for _, term := range pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
-		matched := 0
-		for _, want := range keys {
-			for _, expr := range term.MatchExpressions {
+		matched, total := 0, 0
+		for _, expr := range term.MatchExpressions {
+			if expr.Key == NodeLabelKueue && expr.Operator == corev1.NodeSelectorOpNotIn {
+				continue
+			}
+			total++
+			for _, want := range keys {
 				if expr.Key == want && expr.Operator == corev1.NodeSelectorOpIn && len(expr.Values) == 1 && expr.Values[0] == "true" {
 					matched++
 				}
 			}
 		}
-		if matched == len(keys) && len(term.MatchExpressions) == len(keys) {
+		if matched == len(keys) && total == len(keys) {
 			return true
 		}
 	}
@@ -1411,7 +1420,9 @@ func TestExclusiveWorkloadUsesClaimTemplateAndStampsKueuePodGroup(t *testing.T) 
 	trainer.Spec.PodGroupSize = 2
 	trainer.Spec.PriorityClassName = "interactive"
 
-	r := newReconciler(t, append(enabledNode(), trainer)...)
+	kueueNodeObjs := enabledNode()
+	kueueNodeObjs[0].(*corev1.Node).Labels[NodeLabelKueue] = "true"
+	r := newReconciler(t, append(kueueNodeObjs, trainer)...)
 	settle(t, r, trainer.Name)
 
 	// Exclusive workload uses ResourceClaimTemplate, zero ClaimLedgers.
@@ -1617,7 +1628,9 @@ func TestQueuedWorkloadDoesNotExpireWhenGateMissed(t *testing.T) {
 	trainer.Spec.QueueName = "gang-lq"
 	trainer.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
 
-	r := newReconciler(t, append(enabledNode(), trainer)...)
+	kueueNodeObjs := enabledNode()
+	kueueNodeObjs[0].(*corev1.Node).Labels[NodeLabelKueue] = "true"
+	r := newReconciler(t, append(kueueNodeObjs, trainer)...)
 	r.PlacementTimeout = 5 * time.Minute
 	runReconcile(t, r, trainer.Name)
 
@@ -1633,5 +1646,164 @@ func TestQueuedWorkloadDoesNotExpireWhenGateMissed(t *testing.T) {
 	runReconcile(t, r, trainer.Name)
 	if got := getWorker(t, r, trainer.Name); got.Status.Phase != openrlv1alpha1.PhasePending {
 		t.Fatalf("first Unschedulable after missed gate: phase = %q (reason=%q), want Pending", got.Status.Phase, got.Status.Reason)
+	}
+}
+
+// Separate-pool isolation: when a node pool is labeled openrl.io/kueue=true,
+// non-queued workloads (e.g. shared 1-GPU FFT) exclude those nodes both in
+// fleet tier planning and in pod NodeAffinity, while queued workloads place
+// on them normally.
+func TestSeparateKueuePoolExcludesNonQueuedWorkloads(t *testing.T) {
+	kueueNodeObjs := enabledNode()
+	kueueNode := kueueNodeObjs[0].(*corev1.Node)
+	kueueNode.Labels[NodeLabelKueue] = "true"
+
+	// Shared FFT on a cluster that ONLY has a Kueue-managed node stays Pending
+	// (never steals GPUs from the Kueue pool).
+	fft := trainerWorker("shared-fft", "qwen-8b")
+	fft.Spec.Exclusive = false
+	queued := trainerWorker("kueue-job", "qwen-8b")
+	queued.Spec.Exclusive = true
+	queued.Spec.QueueName = "gang-lq"
+
+	r := newReconciler(t, append(kueueNodeObjs, fft, queued)...)
+	runReconcile(t, r, fft.Name)
+	if st := getWorker(t, r, fft.Name).Status; st.Phase != openrlv1alpha1.PhasePending || st.PodName != "" {
+		t.Fatalf("shared FFT with only Kueue nodes: status = %+v, want Pending without pod", st)
+	}
+	settle(t, r, queued.Name)
+	queuedPod := getPod(t, r, "orw-"+queued.Name)
+	if queuedPod == nil {
+		t.Fatal("queued workload should place on openrl.io/kueue=true node")
+	}
+	for _, term := range queuedPod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+		found := false
+		for _, expr := range term.MatchExpressions {
+			if expr.Key == NodeLabelKueue && expr.Operator == corev1.NodeSelectorOpIn && len(expr.Values) == 1 && expr.Values[0] == "true" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("queued pod term %+v missing %s In [true] requirement", term, NodeLabelKueue)
+		}
+	}
+
+	// Add a separate non-Kueue node pool: shared FFT places there and stamps
+	// openrl.io/kueue NotIn ["true"] on every required NodeSelectorTerm.
+	sharedNodeName := "node-shared-fft"
+	sharedNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: sharedNodeName,
+			Labels: map[string]string{
+				NodeLabelEnabled: "true",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("340Gi")},
+		},
+	}
+	product := "NVIDIA A100"
+	uuid := "GPU-shared-0"
+	sharedSlice := &resourcev1.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "slice-shared"},
+		Spec: resourcev1.ResourceSliceSpec{
+			Driver:   testDriver,
+			NodeName: &sharedNodeName,
+			Pool:     resourcev1.ResourcePool{Name: sharedNodeName, ResourceSliceCount: 1},
+			Devices: []resourcev1.Device{{
+				Name:       "gpu-0",
+				Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{"productName": {StringValue: &product}, "uuid": {StringValue: &uuid}},
+				Capacity:   map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{"memory": {Value: resource.MustParse("80Gi")}},
+			}},
+		},
+	}
+	if err := r.Create(context.Background(), sharedNode); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Create(context.Background(), sharedSlice); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, r, fft.Name)
+	fftPod := getPod(t, r, "orw-"+fft.Name)
+	if fftPod == nil {
+		t.Fatal("shared FFT should place once a non-Kueue node exists")
+	}
+	for _, term := range fftPod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+		found := false
+		for _, expr := range term.MatchExpressions {
+			if expr.Key == NodeLabelKueue && expr.Operator == corev1.NodeSelectorOpNotIn && len(expr.Values) == 1 && expr.Values[0] == "true" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("non-queued pod term %+v missing %s NotIn [true] exclusion", term, NodeLabelKueue)
+		}
+	}
+
+	// Symmetric pool check across heterogeneous hardware: the Kueue pool has
+	// 96Gi devices while the shared pool has 80Gi devices. A new queued
+	// workload must plan tiers strictly against the 96Gi Kueue pool (ignoring
+	// the 80Gi shared node).
+	queued2 := trainerWorker("kueue-job-2", "qwen-8b")
+	queued2.Spec.Exclusive = true
+	queued2.Spec.QueueName = "gang-lq"
+	if err := r.Create(context.Background(), queued2); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, r, queued2.Name)
+	var tmpl2 resourcev1.ResourceClaimTemplate
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: claimNameFor(queued2)}, &tmpl2); err != nil {
+		t.Fatalf("queued2 template: %v", err)
+	}
+	tiers2 := tmpl2.Spec.Spec.Devices.Requests[0].FirstAvailable
+	if len(tiers2) != 1 || !strings.Contains(tiers2[0].Selectors[0].CEL.Expression, `quantity("96Gi")) <= 0`) {
+		t.Fatalf("queued2 tiers = %+v, want only 96Gi Kueue pool tier (excluding 80Gi shared node)", tiers2)
+	}
+
+	// If an operator labels an existing shared-FFT node openrl.io/kueue=true
+	// while a worker already holds a claim there, repairPlacementAssignment must
+	// still see the live claim so Pod termination is reported cleanly instead of
+	// requeuing forever as fake cache lag.
+	allocateClaimOn(t, r, claimOf(t, r, fft.Name), sharedNodeName, "gpu-0")
+	runReconcile(t, r, fft.Name)
+	if got := getWorker(t, r, fft.Name).Status.NodeName; got != sharedNodeName {
+		t.Fatalf("shared FFT node before relabel = %q, want %q", got, sharedNodeName)
+	}
+	var sn corev1.Node
+	if err := r.Get(context.Background(), types.NamespacedName{Name: sharedNodeName}, &sn); err != nil {
+		t.Fatal(err)
+	}
+	sn.Labels[NodeLabelKueue] = "true"
+	if err := r.Update(context.Background(), &sn); err != nil {
+		t.Fatal(err)
+	}
+	fftPod = getPod(t, r, "orw-"+fft.Name)
+	fftPod.Status.Phase = corev1.PodSucceeded
+	if err := r.Status().Update(context.Background(), fftPod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, fft.Name)
+	if got := getWorker(t, r, fft.Name).Status.Phase; got != openrlv1alpha1.PhaseSucceeded {
+		t.Fatalf("shared FFT after node relabeled kueue=true: phase = %q, want Succeeded", got)
+	}
+}
+
+func TestQueuedWorkloadRequiresExplicitKueueNodeLabel(t *testing.T) {
+	// With only unlabeled openrl.io/enabled=true nodes, a queued workload must
+	// fail closed (stay Pending with no pod or ResourceClaimTemplate) until at
+	// least one node is explicitly labeled openrl.io/kueue=true.
+	queued := trainerWorker("kueue-waiting", "qwen-8b")
+	queued.Spec.Exclusive = true
+	queued.Spec.QueueName = "gang-lq"
+
+	r := newReconciler(t, append(enabledNode(), queued)...)
+	runReconcile(t, r, queued.Name)
+
+	if st := getWorker(t, r, queued.Name).Status; st.Phase != openrlv1alpha1.PhasePending || st.PodName != "" {
+		t.Fatalf("queued workload without openrl.io/kueue=true node: status = %+v, want Pending without pod", st)
+	}
+	var tmpl resourcev1.ResourceClaimTemplate
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: claimNameFor(queued)}, &tmpl); !apierrors.IsNotFound(err) {
+		t.Fatalf("must not create ResourceClaimTemplate against unlabeled nodes, got err=%v", err)
 	}
 }
