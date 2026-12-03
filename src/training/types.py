@@ -45,10 +45,15 @@ class LoraConfig(BaseModel):
   train_unembed: bool = False
 
 
+Dtype = Literal["float32", "bfloat16"]
+DTYPES: tuple[str, ...] = ("float32", "bfloat16")
+
+
 class FFTConfig(BaseModel):
   seed: int | None = None
   cpu_offload: bool = True
   weight_sync_strategy: str | None = None
+  master_dtype: Dtype | None = None
 
 
 FineTuningType = Literal["lora", "full"]
@@ -82,9 +87,6 @@ def check_sampler_dtype(fine_tuning_type: str, sampler_dtype: str, sampler_accel
   if sampler_accel == "tpu" and sampler_dtype in GPU_ONLY_FP8_SAMPLER_DTYPES:
     raise ValueError(f"openrl.sampler_dtype={sampler_dtype} is GPU-only and not supported on TPU samplers; use openrl.sampler_dtype=fp8 on TPU")
 
-
-Dtype = Literal["float32", "bfloat16"]
-DTYPES: tuple[str, ...] = ("float32", "bfloat16")
 
 
 def check_master_dtype(fine_tuning_type: str, master_dtype: str) -> None:
