@@ -27,7 +27,6 @@ import (
 const (
 	testNamespace = "open-rl"
 	testDriver    = "gpu.nvidia.com"
-	testTPUDriver = "tpu.google.com"
 	testNode      = "node-a"
 )
 
@@ -168,15 +167,13 @@ func newReconciler(t *testing.T, objects ...client.Object) *WorkloadReconciler {
 		Namespace:        testNamespace,
 		DeviceClass:      testDriver,
 		DeviceDriver:     testDriver,
-		TPUDeviceClass:   testTPUDriver,
-		TPUDeviceDriver:  testTPUDriver,
 		RetryInterval:    time.Second,
 		PlacementTimeout: time.Hour,
 		// The scripted tests reason about one dedicated claim per worker, so
 		// they pin spread. Binpack tests set it explicitly; the storm runs both.
 		PlacementStrategy: placement.StrategySpread,
 		// The built-in TPU defaults, as main.go sets them.
-		TPUDeviceMemoryTable: DefaultTPUMemoryTable,
+		TPUMemory: DefaultTPUMemory,
 	}
 }
 
@@ -1235,7 +1232,7 @@ func TestClaimFloorIsExactBytes(t *testing.T) {
 	r := newReconciler(t, enabledNode()...)
 	device := 80*placement.GiB - 360*1024*1024 // ~79.65Gi
 	floor := 79*placement.GiB + 512*1024*1024  // 79.5Gi: fits the device, rounds up past it
-	claim := r.buildClaim("claim-x", openrlv1alpha1.AcceleratorTypeGPU, []placement.Tier{{Name: "t1x80", Count: 1, FloorBytes: floor, CeilingBytes: device}})
+	claim := r.buildClaim("claim-x", []placement.Tier{{Name: "t1x80", Count: 1, FloorBytes: floor, CeilingBytes: device}})
 
 	expr := claim.Spec.Devices.Requests[0].FirstAvailable[0].Selectors[0].CEL.Expression
 	if want := fmt.Sprintf(`quantity("%d")) >= 0`, floor); !strings.Contains(expr, want) {
@@ -1320,38 +1317,6 @@ func TestMultiGPUWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
 	}
 }
 
-// tpuNode is an enabled pool published by the TPU driver: four chips of one
-// generation. Like the real driver it reports no memory capacity.
-func tpuNode(name, gen string) []client.Object {
-	node := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{NodeLabelEnabled: "true"}},
-		Status:     corev1.NodeStatus{Allocatable: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("700Gi")}},
-	}
-	devices := make([]resourcev1.Device, 4)
-	for i := range devices {
-		devices[i] = resourcev1.Device{
-			Name:       fmt.Sprintf("tpu-%d", i),
-			Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{"tpuGen": {StringValue: &gen}},
-		}
-	}
-	slice := &resourcev1.ResourceSlice{
-		ObjectMeta: metav1.ObjectMeta{Name: "slice-" + name},
-		Spec: resourcev1.ResourceSliceSpec{
-			Driver:   testTPUDriver,
-			NodeName: &node.Name,
-			Pool:     resourcev1.ResourcePool{Name: name, ResourceSliceCount: 1},
-			Devices:  devices,
-		},
-	}
-	return []client.Object{node, slice}
-}
-
-func tpuWorker(name, modelID string) *openrlv1alpha1.Workload {
-	w := trainerWorker(name, modelID)
-	w.Spec.Accelerator.Type = openrlv1alpha1.AcceleratorTypeTPU
-	return w
-}
-
 func claimFor(t *testing.T, r *WorkloadReconciler, worker string) *resourcev1.ResourceClaim {
 	t.Helper()
 	var claim resourcev1.ResourceClaim
@@ -1374,7 +1339,7 @@ func TestUntypedWorkloadClaimIsUnchanged(t *testing.T) {
 		slice.Spec.Devices[i].Capacity["memory"] = resourcev1.DeviceCapacity{Value: resource.MustParse("48Gi")}
 	}
 	objects = append(objects, node, slice, worker("w-a", "model-a", openrlv1alpha1.RoleTrainer, "40Gi"))
-	r := newReconciler(t, append(objects, tpuNode("tpu-a", "v6e")...)...)
+	r := newReconciler(t, append(objects, tpuNode("tpu-a", "tpu-v6e-slice")...)...)
 
 	runReconcile(t, r, "w-a")
 	claim := claimFor(t, r, "w-a")
@@ -1389,204 +1354,6 @@ func TestUntypedWorkloadClaimIsUnchanged(t *testing.T) {
 	const want = `{"Labels":{"openrl.io/managed":"true"},"Spec":{"devices":{"requests":[{"name":"gpu","firstAvailable":[{"name":"t1x48","deviceClassName":"gpu.nvidia.com","selectors":[{"cel":{"expression":"device.capacity[\"gpu.nvidia.com\"].memory.compareTo(quantity(\"42949672960\")) \u003e= 0 \u0026\u0026 device.capacity[\"gpu.nvidia.com\"].memory.compareTo(quantity(\"48Gi\")) \u003c= 0"}}],"allocationMode":"ExactCount","count":1},{"name":"t1x96","deviceClassName":"gpu.nvidia.com","selectors":[{"cel":{"expression":"device.capacity[\"gpu.nvidia.com\"].memory.compareTo(quantity(\"42949672960\")) \u003e= 0 \u0026\u0026 device.capacity[\"gpu.nvidia.com\"].memory.compareTo(quantity(\"96Gi\")) \u003c= 0"}}],"allocationMode":"ExactCount","count":1}]}]}}}`
 	if string(got) != want {
 		t.Errorf("claim changed:\n got %s\nwant %s", got, want)
-	}
-}
-
-// On a mixed fleet each workload's claim asks for its own type's device
-// class, priced only against its own type's nodes, and its pod prefers only
-// those nodes.
-func TestMixedFleetPlacesEachTypeOnItsOwnNodes(t *testing.T) {
-	objects := append(enabledNode(), tpuNode("tpu-a", "v6e")...)
-	objects = append(objects, tpuNode("tpu-b", "v5e")...)
-	objects = append(objects, worker("g", "model-a", openrlv1alpha1.RoleTrainer, "12Gi"), tpuWorker("t", "model-b"))
-	r := newReconciler(t, objects...)
-	settle(t, r, "g", "t")
-
-	for _, tc := range []struct {
-		worker, class string
-		tiers         []string
-	}{
-		{"g", testDriver, []string{"t1x96"}},
-		{"t", testTPUDriver, []string{"t1x32"}},
-	} {
-		var names []string
-		for _, sub := range claimFor(t, r, tc.worker).Spec.Devices.Requests[0].FirstAvailable {
-			names = append(names, sub.Name)
-			if sub.DeviceClassName != tc.class || !strings.Contains(sub.Selectors[0].CEL.Expression, `["`+tc.class+`"]`) {
-				t.Errorf("%s tier %s: class %s, CEL %s; want %s for both", tc.worker, sub.Name, sub.DeviceClassName, sub.Selectors[0].CEL.Expression, tc.class)
-			}
-		}
-		if strings.Join(names, ",") != strings.Join(tc.tiers, ",") {
-			t.Errorf("%s tiers = %v, want %v", tc.worker, names, tc.tiers)
-		}
-	}
-	// A 12Gi TPU worker fits both TPU sizes, so its pod ranks them; no GPU node.
-	small := tpuWorker("t-small", "model-c")
-	small.Spec.Accelerator.Memory = resource.MustParse("12Gi")
-	if err := r.Create(context.Background(), small); err != nil {
-		t.Fatal(err)
-	}
-	settle(t, r, "t-small")
-	terms := getPod(t, r, "orw-t-small").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
-	if len(terms) != 1 || terms[0].Preference.MatchFields[0].Values[0] != "tpu-b" {
-		t.Errorf("t-small preferred terms = %+v, want only tpu-b", terms)
-	}
-}
-
-// readFleet tags every node with its driver's type and counts each type
-// apart. TPU chips are sized from the memory table; chips of a generation
-// the table lacks still count, but size nothing.
-func TestFleetCountsCapacityPerType(t *testing.T) {
-	objects := append(enabledNode(), tpuNode("tpu-a", "v6e")...)
-	objects = append(objects, tpuNode("tpu-b", "v4")...)
-	r := newReconciler(t, append(objects, tpuWorker("t", "model-b"))...)
-
-	fleet, err := r.readFleet(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if nodes, devices := fleet.Capacity("GPU"); nodes != 1 || devices != 2 {
-		t.Errorf("GPU capacity = %d nodes, %d devices; want 1, 2", nodes, devices)
-	}
-	if nodes, devices := fleet.Capacity("TPU"); nodes != 2 || devices != 8 {
-		t.Errorf("TPU capacity = %d nodes, %d devices; want 2, 8", nodes, devices)
-	}
-	if got := fleet.Nodes[testNode].Type; got != "GPU" {
-		t.Errorf("%s type = %q, want GPU", testNode, got)
-	}
-	if got := fleet.Nodes["tpu-a"].DeviceMemoryBytes; got != 32*placement.GiB {
-		t.Errorf("tpu-a device memory = %d, want 32Gi from the table", got)
-	}
-	if got := fleet.Nodes["tpu-b"].DeviceMemoryBytes; got != 0 {
-		t.Errorf("tpu-b device memory = %d, want 0: v4 is not in the table", got)
-	}
-
-	runReconcile(t, r, "t")
-	if after := getWorker(t, r, "t"); after.Status.ClaimName == "" {
-		t.Errorf("status = %+v, want a claim on the table-sized chips", after.Status)
-	}
-}
-
-// Device memory is the driver's own capacity when it has one, else the
-// table's entry for the device's attribute. A device with neither is not
-// sized.
-func TestDeviceMemoryPrefersCapacityThenTable(t *testing.T) {
-	table := DefaultTPUMemoryTable
-	device := func(gen, memory string) *resourcev1.Device {
-		d := &resourcev1.Device{Name: "d"}
-		if gen != "" {
-			d.Attributes = map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{"tpuGen": {StringValue: &gen}}
-		}
-		if memory != "" {
-			d.Capacity = map[resourcev1.QualifiedName]resourcev1.DeviceCapacity{"memory": {Value: resource.MustParse(memory)}}
-		}
-		return d
-	}
-	for _, tc := range []struct {
-		name   string
-		device *resourcev1.Device
-		table  MemoryTable
-		want   int64
-		ok     bool
-	}{
-		{"capacity wins over the table", device("v6e", "48Gi"), table, 48 * placement.GiB, true},
-		{"capacity with no table", device("", "96Gi"), MemoryTable{}, 96 * placement.GiB, true},
-		{"table by attribute", device("v5p", ""), table, 95 * placement.GiB, true},
-		{"value not in the table", device("v4", ""), table, 0, false},
-		{"no attribute", device("", ""), table, 0, false},
-		{"no table", device("v6e", ""), MemoryTable{}, 0, false},
-	} {
-		got, ok := deviceMemory(tc.device, tc.table)
-		if got != tc.want || ok != tc.ok {
-			t.Errorf("%s: deviceMemory = %d, %v; want %d, %v", tc.name, got, ok, tc.want, tc.ok)
-		}
-	}
-}
-
-// With no node of its type a workload waits like any other unplaced worker,
-// and its reason names the missing type.
-func TestNoNodeOfTheTypeWaitsNamingTheType(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		fleet   []client.Object
-		worker  *openrlv1alpha1.Workload
-		mention string
-	}{
-		{"TPU on GPU-only", enabledNode(), tpuWorker("w", "model-a"), "no enabled node has TPU devices"},
-		{"GPU on TPU-only", tpuNode("tpu-a", "v6e"), trainerWorker("w", "model-a"), "no enabled node has GPU devices"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := newReconciler(t, append(tc.fleet, tc.worker)...)
-			if result := runReconcile(t, r, "w"); result.RequeueAfter == 0 {
-				t.Errorf("requeueAfter = 0, want a retry")
-			}
-			after := getWorker(t, r, "w")
-			if after.Status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(after.Status.Reason, tc.mention) {
-				t.Fatalf("status = %+v, want Pending with %q", after.Status, tc.mention)
-			}
-			if after.Status.ClaimName != "" {
-				t.Errorf("a claim was cut: %s", after.Status.ClaimName)
-			}
-		})
-	}
-}
-
-// A TPU claim matches chips by generation, since they carry no capacity to
-// compare, and takes every matching chip on the node: the TPU driver only
-// prepares whole-node claims.
-func TestTPUClaimTakesTheWholeNodeByGeneration(t *testing.T) {
-	objects := append(tpuNode("tpu-a", "v6e"), tpuNode("tpu-b", "v5e")...)
-	small := tpuWorker("t", "model-a")
-	small.Spec.Accelerator.Memory = resource.MustParse("12Gi")
-	r := newReconciler(t, append(objects, small)...)
-	settle(t, r, "t")
-
-	type tier struct {
-		name, cel string
-	}
-	var got []tier
-	for _, sub := range claimFor(t, r, "t").Spec.Devices.Requests[0].FirstAvailable {
-		got = append(got, tier{sub.Name, sub.Selectors[0].CEL.Expression})
-		if sub.DeviceClassName != testTPUDriver || sub.AllocationMode != resourcev1.DeviceAllocationModeAll || sub.Count != 0 {
-			t.Errorf("tier %s: class %s, mode %s, count %d; want %s, All, 0", sub.Name, sub.DeviceClassName, sub.AllocationMode, sub.Count, testTPUDriver)
-		}
-	}
-	want := []tier{
-		{"t1x16", `device.attributes["tpu.google.com"].tpuGen in ["v5e"]`},
-		{"t1x32", `device.attributes["tpu.google.com"].tpuGen in ["v6e"]`},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("tiers = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i].name != want[i].name || !strings.Contains(got[i].cel, want[i].cel) {
-			t.Errorf("tier %d = %v, want %s with %s", i, got[i], want[i].name, want[i].cel)
-		}
-	}
-}
-
-// A table-priced tier sizes a device the way deviceMemory does: by its own
-// capacity when it publishes one, else by the table. Both lookups are guarded,
-// so a device missing the key doesn't fail evaluation.
-func TestTierBoundsPrefersCapacityThenTable(t *testing.T) {
-	devices := deviceConfig{driver: "tpu.google.com", memoryTable: DefaultTPUMemoryTable}
-	tier := placement.Tier{Name: "t1x32", Count: 1, FloorBytes: 20 * placement.GiB, CeilingBytes: 32 * placement.GiB}
-	want := `"memory" in device.capacity["tpu.google.com"] ? ` +
-		`(device.capacity["tpu.google.com"].memory.compareTo(quantity("21474836480")) >= 0 && device.capacity["tpu.google.com"].memory.compareTo(quantity("32Gi")) <= 0) : ` +
-		`("tpuGen" in device.attributes["tpu.google.com"] && device.attributes["tpu.google.com"].tpuGen in ["v6e"])`
-	if got := tierBounds(devices, tier); got != want {
-		t.Errorf("CEL =\n%s\nwant\n%s", got, want)
-	}
-}
-
-// A tier sized on a chip's own capacity, with no table entry in its size
-// bucket, keeps the capacity bounds.
-func TestTPUClaimCapacityTier(t *testing.T) {
-	r := newReconciler(t)
-	sized := placement.Tier{Name: "t1x48", Count: 1, FloorBytes: 20 * placement.GiB, CeilingBytes: 48 * placement.GiB}
-	sub := r.buildClaim("c", openrlv1alpha1.AcceleratorTypeTPU, []placement.Tier{sized}).Spec.Devices.Requests[0].FirstAvailable[0]
-	if cel := sub.Selectors[0].CEL.Expression; !strings.HasPrefix(cel, `device.capacity["tpu.google.com"].memory`) || strings.Contains(cel, "tpuGen") {
-		t.Errorf("CEL = %s, want capacity bounds", sub.Selectors[0].CEL.Expression)
 	}
 }
 

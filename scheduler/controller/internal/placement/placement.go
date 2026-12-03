@@ -46,13 +46,14 @@ func CeilGiB(bytes int64) int64 {
 	return (bytes + GiB - 1) / GiB
 }
 
-// Node is one accelerator pool: hardware from the driver's ResourceSlice,
-// policy from the operator's node labels.
+// Node is one accelerator pool: hardware from the driver's ResourceSlice or,
+// for a TPU node, from the node itself; policy from the operator's node labels.
 type Node struct {
 	Name string
-	// Type is the accelerator type of the driver that published the node.
+	// Type is the accelerator type of the node's devices.
 	Type string
-	// DeviceCount and DeviceMemoryBytes come from the DRA driver.
+	// DeviceCount and DeviceMemoryBytes come from the DRA driver, or for a TPU
+	// node from its allocatable chips and the per-chip memory table.
 	DeviceCount       int
 	DeviceMemoryBytes int64
 	// HostMemoryBytes is the node's allocatable memory, which bounds how many
@@ -66,6 +67,9 @@ type Node struct {
 	// Roles is the set of worker roles the operator allowed on this pool.
 	Roles   map[string]bool
 	Product string
+	// Selector is the node labels a pod must select to land on this pool's
+	// hardware shape. Set for pools placed without a claim.
+	Selector map[string]string
 }
 
 // Accepts reports whether the operator allowed this role on this pool.

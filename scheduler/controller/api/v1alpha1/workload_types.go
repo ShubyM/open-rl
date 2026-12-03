@@ -64,9 +64,9 @@ const (
 	AcceleratorModeMultiGPU  AcceleratorMode = "MultiGPU"
 )
 
-// AcceleratorType is the kind of device a workload runs on. Each type has its
-// own DRA driver and device class, and a workload lands only on nodes whose
-// driver publishes its type.
+// AcceleratorType is the kind of device a workload runs on, and a workload
+// lands only on nodes of its type. A GPU workload gets a DRA claim; a TPU
+// workload's pod requests a whole node from GKE's TPU device plugin.
 // +kubebuilder:validation:Enum=GPU;TPU
 type AcceleratorType string
 

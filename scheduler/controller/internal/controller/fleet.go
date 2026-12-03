@@ -28,7 +28,8 @@ const (
 )
 
 // Node labels the operator sets to opt a pool in. Policy, not hardware: the
-// DRA driver's ResourceSlices report what the devices actually are.
+// DRA driver's ResourceSlices, or a TPU node's own labels and allocatable
+// chips, report what the devices actually are.
 //
 // Opting a node in means opting it in exclusively: the controller counts a
 // device as free unless one of its own claims holds it, so GPU workloads it
@@ -108,52 +109,43 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 	return fleet, nil
 }
 
-// poolsFrom merges what the drivers publish with what the operator allowed.
-// Each node is tagged with the accelerator type of the driver describing it.
-// Devices accumulate across slices; where memory differs the smallest wins,
-// because the fit must hold for whichever devices DRA picks.
+// poolsFrom merges the hardware with what the operator allowed. GPU nodes are
+// the ones the DRA driver's slices describe; a node with TPU chips is read
+// from the node itself. GPU devices accumulate across slices; where memory
+// differs the smallest wins, because the fit must hold for whichever devices
+// DRA picks.
 func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.ResourceSlice, nodes []corev1.Node) map[string]*placement.Node {
 	logger := log.FromContext(ctx)
 
 	devices := map[string]*placement.Node{}
-	for _, accel := range acceleratorTypes {
-		config := r.deviceConfig(accel)
-		if config.driver == "" {
-			continue
-		}
-		// Devices with no known memory (neither capacity nor a table entry)
-		// are counted only on a node with no sized devices; they size nothing.
-		unsized := map[string]int{}
-		for _, i := range latestCompletePools(ctx, slices, config.driver) {
-			spec := slices[i].Spec
-			name := *spec.NodeName
-			pool := devices[name]
-			if pool != nil && pool.Type != string(accel) {
-				logger.Info("node has devices of more than one accelerator type; placing only the first",
-					"node", name, "type", pool.Type, "ignored", accel)
+	// Devices with no memory capacity are counted only on a node with no
+	// sized devices; they size nothing.
+	unsized := map[string]int{}
+	for _, i := range latestCompletePools(ctx, slices, r.DeviceDriver) {
+		spec := slices[i].Spec
+		name := *spec.NodeName
+		pool := devices[name]
+		for j := range spec.Devices {
+			device := spec.Devices[j]
+			if pool == nil {
+				pool = &placement.Node{Name: name, Type: string(openrlv1alpha1.AcceleratorTypeGPU), Product: productOf(&device)}
+				devices[name] = pool
+			}
+			capacity, ok := device.Capacity["memory"]
+			if !ok {
+				unsized[name]++
 				continue
 			}
-			for j := range spec.Devices {
-				device := spec.Devices[j]
-				if pool == nil {
-					pool = &placement.Node{Name: name, Type: string(accel), Product: productOf(&device)}
-					devices[name] = pool
-				}
-				memory, ok := deviceMemory(&device, config.memoryTable)
-				if !ok {
-					unsized[name]++
-					continue
-				}
-				if pool.DeviceCount == 0 || memory < pool.DeviceMemoryBytes {
-					pool.DeviceMemoryBytes = memory
-				}
-				pool.DeviceCount++
+			memory := capacity.Value.Value()
+			if pool.DeviceCount == 0 || memory < pool.DeviceMemoryBytes {
+				pool.DeviceMemoryBytes = memory
 			}
+			pool.DeviceCount++
 		}
-		for name, count := range unsized {
-			if pool := devices[name]; pool.DeviceCount == 0 {
-				pool.DeviceCount = count
-			}
+	}
+	for name, count := range unsized {
+		if pool := devices[name]; pool.DeviceCount == 0 {
+			pool.DeviceCount = count
 		}
 	}
 
@@ -162,8 +154,11 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 		node := &nodes[i]
 		pool, ok := devices[node.Name]
 		if !ok {
-			logger.Info("node is enabled but no ResourceSlice from a known driver describes it; skipping it for placement",
-				"node", node.Name, "gpuDriver", r.DeviceDriver, "tpuDriver", r.TPUDeviceDriver)
+			pool = tpuPool(node, r.TPUMemory)
+		}
+		if pool == nil {
+			logger.Info("node is enabled but has no TPU chips and no ResourceSlice from the GPU driver; skipping it for placement",
+				"node", node.Name, "gpuDriver", r.DeviceDriver)
 			continue
 		}
 		// No role labels means both roles. A label set to "false" denies
@@ -193,29 +188,10 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 	return pools
 }
 
-// deviceMemory is the driver's own memory capacity when it publishes one,
-// else the table's entry for the device's attribute value.
-func deviceMemory(device *resourcev1.Device, table MemoryTable) (int64, bool) {
-	if capacity, ok := device.Capacity["memory"]; ok {
-		return capacity.Value.Value(), true
-	}
-	if !table.Enabled() {
-		return 0, false
-	}
-	attr, ok := device.Attributes[resourcev1.QualifiedName(table.Attribute)]
-	if !ok || attr.StringValue == nil {
-		return 0, false
-	}
-	return table.Lookup(*attr.StringValue)
-}
-
-// productOf is the device's product label for messages: NVIDIA's
-// productName, or the TPU driver's accelerator.
+// productOf is the device's product label for messages: NVIDIA's productName.
 func productOf(device *resourcev1.Device) string {
-	for _, key := range []resourcev1.QualifiedName{"productName", "accelerator"} {
-		if attr, ok := device.Attributes[key]; ok && attr.StringValue != nil {
-			return *attr.StringValue
-		}
+	if attr, ok := device.Attributes["productName"]; ok && attr.StringValue != nil {
+		return *attr.StringValue
 	}
 	return ""
 }
@@ -373,25 +349,6 @@ func allocatedNode(claim *resourcev1.ResourceClaim) string {
 
 func isHostnameKey(key string) bool {
 	return key == corev1.LabelHostname || key == "metadata.name"
-}
-
-// acceleratorTypes is every type the fleet is read for, in the order a node
-// published by more than one driver is claimed.
-var acceleratorTypes = []openrlv1alpha1.AcceleratorType{openrlv1alpha1.AcceleratorTypeGPU, openrlv1alpha1.AcceleratorTypeTPU}
-
-// deviceConfig is how one accelerator type is read and claimed: its DRA
-// device class and driver, and the memory table sizing devices that publish
-// no capacity.
-type deviceConfig struct {
-	class, driver string
-	memoryTable   MemoryTable
-}
-
-func (r *WorkloadReconciler) deviceConfig(accel openrlv1alpha1.AcceleratorType) deviceConfig {
-	if accel == openrlv1alpha1.AcceleratorTypeTPU {
-		return deviceConfig{class: r.TPUDeviceClass, driver: r.TPUDeviceDriver, memoryTable: r.TPUDeviceMemoryTable}
-	}
-	return deviceConfig{class: r.DeviceClass, driver: r.DeviceDriver}
 }
 
 // acceleratorType is the workload's type; unset reads as GPU, as the CRD
