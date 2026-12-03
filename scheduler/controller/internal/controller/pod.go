@@ -255,18 +255,32 @@ func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName,
 	// Constraining the pod is what constrains where its claim can land.
 	// Two ORed terms, because a node selector cannot say "or unlabeled":
 	// the documented default is that a node naming no role labels takes both.
+	// Pool isolation is symmetric: queued workloads require openrl.io/kueue=true,
+	// while non-queued workloads (including shared FFT) exclude it.
+	kueueReq := corev1.NodeSelectorRequirement{
+		Key:      NodeLabelKueue,
+		Operator: corev1.NodeSelectorOpNotIn,
+		Values:   []string{"true"},
+	}
+	if worker.Spec.QueueName != "" {
+		kueueReq.Operator = corev1.NodeSelectorOpIn
+	}
+	roleMatched := []corev1.NodeSelectorRequirement{
+		{Key: NodeLabelEnabled, Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
+		{Key: nodeRoleLabel[worker.Spec.Role], Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
+		kueueReq,
+	}
+	unlabeledRole := []corev1.NodeSelectorRequirement{
+		{Key: NodeLabelEnabled, Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
+		{Key: NodeLabelTrainer, Operator: corev1.NodeSelectorOpDoesNotExist},
+		{Key: NodeLabelSampler, Operator: corev1.NodeSelectorOpDoesNotExist},
+		kueueReq,
+	}
 	pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
 		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
 			NodeSelectorTerms: []corev1.NodeSelectorTerm{
-				{MatchExpressions: []corev1.NodeSelectorRequirement{
-					{Key: NodeLabelEnabled, Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
-					{Key: nodeRoleLabel[worker.Spec.Role], Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
-				}},
-				{MatchExpressions: []corev1.NodeSelectorRequirement{
-					{Key: NodeLabelEnabled, Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
-					{Key: NodeLabelTrainer, Operator: corev1.NodeSelectorOpDoesNotExist},
-					{Key: NodeLabelSampler, Operator: corev1.NodeSelectorOpDoesNotExist},
-				}},
+				{MatchExpressions: roleMatched},
+				{MatchExpressions: unlabeledRole},
 			},
 		},
 		// The tiers order device sizes inside the claim, but firstAvailable

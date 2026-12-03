@@ -121,10 +121,11 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	request := requestFrom(&worker)
 	request.MaxSeats = r.MaxSeatsPerClaim
+	eligibleFleet := fleetForWorkload(fleet, worker.Spec.QueueName != "")
 	if !request.Shareable {
-		return r.placeExclusive(ctx, &worker, request, fleet)
+		return r.placeExclusive(ctx, &worker, request, eligibleFleet)
 	}
-	return r.place(ctx, &worker, request, fleet)
+	return r.place(ctx, &worker, request, eligibleFleet)
 }
 
 func validateExclusiveQueue(worker *openrlv1alpha1.Workload) error {
