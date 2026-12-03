@@ -2,7 +2,7 @@
 
 **Status:** Implemented on `feat/tpu`
 **Author:** Hoda Mohammadi
-**Last updated:** 2026-12-02
+**Last updated:** 2026-11-03
 
 ## 1. Summary
 
@@ -15,9 +15,9 @@ fine-tuning. No weight format is converted.
 
 A client asks for TPU with a preference on the model, and the API server and
 the scheduler do the rest: the API server builds the worker from a TPU image
-and the scheduler places it on a TPU node through GKE's TPU device plugin.
-GPU code paths are unchanged, and a cluster can hold GPU and TPU nodes under
-one deployment.
+and the scheduler places it on a TPU node through the Kubernetes DRA driver
+for TPUs. GPU code paths are unchanged, and a cluster can hold GPU and TPU
+nodes under one deployment.
 
 What runs: shared and exclusive LoRA, and exclusive full fine-tuning. Each
 worker uses one chip. See [OpenRL on GKE TPU nodes](../setup/tpu-on-gke.md)
@@ -30,7 +30,7 @@ flowchart LR
   Client["Client (Tinker SDK)<br/>asks for TPU"]
   subgraph CP["Control plane (CPU nodes)"]
     API["API server<br/>validates the request,<br/>picks the TPU images"]
-    Sched["Scheduler<br/>sizes by TPU generation,<br/>requests a whole node"]
+    Sched["Scheduler<br/>sizes by TPU generation,<br/>claims a whole node"]
     Redis[(Redis)]
   end
   subgraph T["TPU node"]
@@ -42,8 +42,8 @@ flowchart LR
   FS[("Shared volume<br/>adapters, checkpoints, HF cache")]
   Client -->|HTTP| API
   API -->|Workload| Sched
-  Sched -->|Pod| Trainer
-  Sched -->|Pod| Sampler
+  Sched -->|Pod + ResourceClaim| Trainer
+  Sched -->|Pod + ResourceClaim| Sampler
   API <--> Redis
   Trainer <--> Redis
   Sampler <--> Redis
@@ -58,10 +58,9 @@ The design rests on three ideas:
   from the worker image to the node the pod lands on, follows from it. A model
   that says nothing runs on GPU.
 - **TPU is a second accelerator type in the scheduler, not a second
-  scheduler.** The same Workload and the same placement controller serve
-  both. A GPU worker gets a DRA claim; a TPU worker gets a pod that requests
-  a whole node. What TPU adds is a way to read TPU nodes, a way to know how
-  much memory a chip has, and that whole-node rule.
+  scheduler.** The same Workload, the same placement controller and the same
+  DRA machinery serve both. What TPU adds is a driver, a way to know how much
+  memory a chip has, and a rule that a worker takes a whole node.
 - **The workers are the GPU workers.** The trainer and the sampler run the
   same code on a different PyTorch backend. The TPU-specific parts are small
   and sit at the edges: how the device is opened, how batches are shaped so
@@ -98,47 +97,43 @@ sampling pools, and a GPU trainer never serves an adapter a TPU sampler reads.
 
 ## 4. Placement
 
-The scheduler places GPU workers by reading the DRA driver's device
+The scheduler already placed GPU workers by reading the DRA driver's device
 inventory, estimating each worker's memory, and building a ResourceClaim that
-asks for devices of the right size. TPU keeps the estimate and the fit check
-and replaces the claim with a plain pod request, served by the TPU device
-plugin that GKE runs on every TPU node. No driver is installed for TPU.
+asks for devices of the right size. TPU reuses all of it and adds four things.
 
-**TPU nodes are read from the nodes themselves.** GKE publishes a TPU node's
-chips as a resource on the node and its generation and topology as node
-labels. The scheduler reads those for every enrolled node, next to the GPU
-driver's inventory, and tags each node with its type. A TPU request is
-matched only against TPU nodes and a GPU request only against GPU nodes. Role
-labels (trainer-only, sampler-only nodes) work the same for both.
+**A second driver.** The scheduler reads the TPU DRA driver's inventory next
+to the GPU driver's and tags every enrolled node with the type of the driver
+that describes it. A TPU request is matched only against TPU nodes and a GPU
+request only against GPU nodes. Role labels (trainer-only, sampler-only
+nodes) work the same for both.
 
-**Memory by generation.** A node does not say how much memory its chips have.
-TPU memory is fixed per generation, so the scheduler keeps a small table from
-the generation label to the HBM of one chip and uses it to check that a
-worker fits.
+**Memory by generation.** The TPU driver publishes no memory capacity, so the
+chip size cannot be read from the inventory. TPU memory is fixed per
+generation, so the scheduler keeps a small table from the generation attribute
+the driver does publish to the HBM of one chip, and uses it both to size the
+worker and to build the claim's selector. If the driver starts publishing
+memory capacity, the scheduler uses that instead of the table.
 
-**A whole node per worker.** GKE admits a TPU pod only if it names the
-generation and topology of a node and requests every chip on it. The
-scheduler therefore picks a node shape, the one with the smallest chips that
-hold the worker, and creates the pod with that shape's labels and full chip
-count. The worker uses the first chip. This leaves chips idle on multi-chip
-hosts, and it is a limitation to address when multi-chip workers are built.
-
-**Kubernetes picks the node.** The scheduler decides which shape a worker
-needs, not which node is free. A pod whose shape has no free node waits in
-the Kubernetes queue until one frees up. The scheduler keeps no record of
-which TPU nodes are taken, so on a cluster with several shapes that fit, a
-worker can wait on its chosen shape while another sits idle.
+**A whole node per worker.** The TPU driver prepares claims for all chips of
+a node or none. The claim the scheduler builds for a TPU worker therefore asks
+for every chip on a node of the chosen generation, and the worker uses the
+first chip. This leaves chips idle on multi-chip hosts, and it is a
+limitation to address when multi-host workers are built. For now it gives
+deterministic placement: a worker that finds no free node waits in the
+Kubernetes queue instead of starting and colliding with another process at
+runtime initialisation, which is what happens when chips are shared without a
+record of who holds which.
 
 **No sharing.** Shared claims, seats and the time-slice ledger exist so FFT
 workers can take turns on a GPU. Every TPU worker is exclusive, LoRA by
-construction and FFT by the rule above, so none of that applies and time
-slicing is switched off on its pods.
+construction and FFT by the rule above, so each gets a claim of its own and
+time slicing is switched off on its pods.
 
 **Fit and waiting.** A worker must fit one chip; there is no multi-chip
 placement. When nothing fits, or no enrolled node of the type exists, the
 Workload stays pending with the reason, and the release deployments set no
-placement deadline. Node shapes are learned from the nodes that exist, so a
-TPU pool scaled to zero is not seen until it has a node.
+placement deadline. A model that asks for TPU on a cluster whose TPU pool is
+scaled to zero waits for the pool rather than failing.
 
 **Host memory** is sized as on GPU, parameters times a per-kind figure plus a
 per-role overhead, with the limit equal to the request. The TPU overheads were
@@ -238,10 +233,10 @@ so one TorchTPU build serves both roles.
 ## 9. Deployment
 
 One overlay adds TPU to the FFT deployment: the two TPU images on the API
-server, and nothing else. The scheduler's TPU defaults are built in, TPU
-nodes need no driver beyond what GKE runs on them, and the GPU-only
-DaemonSets (time slicer, snapshot agent, metrics) select GPU nodes and place
-no pods on TPU nodes. The same overlay therefore serves a TPU-only cluster and a cluster
+server, and nothing else. The scheduler's TPU defaults are built in, the
+DeviceClass comes from the TPU DRA driver, and the GPU-only DaemonSets (time
+slicer, snapshot agent, metrics) select GPU nodes and place no pods on TPU
+nodes. The same overlay therefore serves a TPU-only cluster and a cluster
 with both kinds of node.
 
 On a mixed cluster a model that prefers TPU runs on TPU and every other model
@@ -254,12 +249,16 @@ refused.
 - **Multi-chip and multi-host workers.** One chip per worker; an FFT model
   must fit one chip's HBM. A multi-chip trainer would be a gang of processes
   under FSDP, which the single device seam leaves room for.
-- **Per-chip placement.** GKE's device plugin grants whole nodes only, so a
-  worker that uses one chip of a four-chip node leaves three idle. One-chip
-  machine types avoid the waste.
-- **Free-node tracking.** The scheduler picks a node shape without knowing
-  which nodes are busy (section 4).
+- **Per-chip claims.** The driver can hand out chips individually in a shared
+  mode, but nothing then records which pod holds which chip, so an unpinned
+  pod dies at start instead of queueing. Whole-node claims until the driver
+  prepares partial claims.
 - **Time-sliced full fine-tuning.** The GPU time slicer checkpoints CUDA
   processes; nothing equivalent exists for the TPU runtime.
 - **Delta weight sync on TPU.** Blocked by the transposed layout.
 - **Local mode.** TPU workers run only through the Kubernetes scheduler.
+- **TPU v7 needs a forked DRA driver.** OpenRL itself needed no change for
+  v7, but the upstream TPU DRA driver does not recognise v7 hardware, so v7
+  clusters run a fork that publishes one device per chip, and GKE's
+  auto-repair must be off on the pool because it repairs a v7 node that
+  advertises no TPU through the device plugin, which every DRA node does.
