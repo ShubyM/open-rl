@@ -137,8 +137,7 @@ slicing is switched off on its pods.
 **Fit and waiting.** A worker must fit one chip; there is no multi-chip
 placement. When nothing fits, or no enrolled node of the type exists, the
 Workload stays pending with the reason, and the release deployments set no
-placement deadline. Node shapes are learned from the nodes that exist, so a
-TPU pool scaled to zero is not seen until it has a node.
+placement deadline.
 
 **Host memory** is sized as on GPU, parameters times a per-kind figure plus a
 per-role overhead, with the limit equal to the request. The TPU overheads were
