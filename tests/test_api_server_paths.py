@@ -134,6 +134,11 @@ class AccelPrefsTest(ApiServerTest):
   """The client's openrl.trainer_accel_prefs and openrl.sampler_accel_prefs
   settings; the model's metadata record keeps them."""
 
+  def setUp(self) -> None:
+    super().setUp()
+    self.enterContext(patch("server.worker_manager.get_state_store", return_value=api_server.state))
+    self.enterContext(patch.object(api_server, "worker_manager", RuntimeManager()))
+
   def metadata(self, response) -> dict:
     return json.loads(api_server.state.get_value_sync(f"open_rl:model_meta:{response.json()['request_id']}"))
 
@@ -164,6 +169,25 @@ class AccelPrefsTest(ApiServerTest):
       )
     self.assertEqual(response.status_code, 400)
     self.assertIn("needs openrl.exclusive=true", response.json()["error"])
+
+  def test_tpu_preferences_are_refused_without_a_pod_worker_manager(self) -> None:
+    cases = (
+      ("static", None, {"openrl.trainer_accel_prefs": "tpu"}),
+      ("static-sampler", None, {"openrl.sampler_accel_prefs": "tpu"}),
+      ("local-lora", object.__new__(LocalWorkerManager), {"openrl.trainer_accel_prefs": "tpu"}),
+      (
+        "local-exclusive-fft",
+        object.__new__(LocalWorkerManager),
+        {"openrl.fine_tuning_type": "full", "openrl.exclusive": "true", "openrl.sampler_accel_prefs": "tpu"},
+      ),
+    )
+    for label, manager, user_metadata in cases:
+      with self.subTest(case=label), patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}), patch.object(api_server, "worker_manager", manager):
+        response = self.post("create_model", {"base_model": "m", "user_metadata": user_metadata})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("pods", response.json()["error"])
+    self.assertEqual(api_server.state.kv_store, {})
+    self.assertEqual(api_server.store.queues, {})
 
 
 class SaveSeqIdZeroTest(ApiServerTest):

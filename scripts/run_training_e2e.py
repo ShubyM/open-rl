@@ -20,7 +20,7 @@ Examples:
   uv run --extra gpu python scripts/run_training_e2e.py scenario=tiny-lora
   uv run --extra gpu python scripts/run_training_e2e.py scenario=tiny-rl steps=4
   uv run --extra gpu python scripts/run_training_e2e.py scenario=lora-textsql
-  uv run --extra gpu python scripts/run_training_e2e.py scenario=tiny-lora accelerator=tpu
+  uv run --extra cpu python scripts/run_training_e2e.py scenario=tiny-lora base_url=http://127.0.0.1:23500 accelerator=tpu
   uv run --extra gpu python scripts/run_training_e2e.py scenario=fft-gsm8k extra='batch=2 rank=32'
   uv run --extra gpu python scripts/run_training_e2e.py scenario=fft-textsql-rl-x2 steps=40 \
       base_model=google/gemma-4-e2b extra_a='rl.learning_rate=1e-6' extra_b='rl.learning_rate=5e-6'
@@ -31,8 +31,9 @@ sets the example's step count and `extra='k=v ...'` forwards additional chz
 overrides to it; two-job scenarios also take `extra_a=` / `extra_b=`, applied on
 top of `extra=` to job-a / job-b only. `accelerator=tpu` adds
 openrl.trainer_accel_prefs=tpu and openrl.sampler_accel_prefs=tpu to the
-examples' TINKER_TAGS, so the API server (started here or at `base_url`) puts
-their workers on TPU. The examples uv environment is kept separate from the root
+examples' TINKER_TAGS; TPU workers run only in scheduler mode, so pair it with
+`base_url=...` pointing at a scheduler-mode backend rather than local startup.
+The examples uv environment is kept separate from the root
 server/eval uv environment; override that path with
 OPEN_RL_EXAMPLES_UV_PROJECT_ENVIRONMENT if needed.
 """
