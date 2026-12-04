@@ -167,3 +167,21 @@ class SessionLifecycleTest(unittest.IsolatedAsyncioTestCase):
   async def test_a_heartbeat_for_an_unknown_session_opens_it(self):
     await self.registry.heartbeat("after-a-wiped-store")
     self.assertTrue(await self.registry.live("after-a-wiped-store"))
+
+  async def test_finishing_a_session_releases_its_workers(self):
+    self.enterContext(patch.dict(os.environ, {"SAMPLING_BACKEND": "torch"}))
+    session = (await self.post("create_session", {}))["session_id"]
+    body = {"base_model": "test-base", "session_id": session, "user_metadata": {"openrl.exclusive": "true"}}
+    model_id = (await self.post("create_model", body))["request_id"]
+    self.assertTrue(await self.registry.live(session))
+
+    response = await self.post(f"sessions/{session}/finish", {"reason": {"type": "success"}, "detail": None})
+    self.assertEqual(response, {"status": "ok"})
+    self.assertFalse(await self.registry.live(session))
+
+    await self.reap()
+    self.assertEqual(self.manager.released, [model_id.lower()])
+
+    # Finishing an already-finished or unknown session is idempotent.
+    again = await self.post(f"sessions/{session}/finish", {})
+    self.assertEqual(again, {"status": "ok"})

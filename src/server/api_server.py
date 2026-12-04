@@ -188,6 +188,11 @@ class SessionHeartbeatRequest(BaseModel):
   session_id: str | None = None
 
 
+class FinishSessionRequest(BaseModel):
+  reason: dict[str, Any] | None = None
+  detail: str | None = None
+
+
 USER_METADATA_DOC = (
   "Free-form client metadata. Keys that start with openrl. are OpenRL settings: "
   "see components.schemas.OpenRLSettings in this document. "
@@ -1072,6 +1077,13 @@ async def session_heartbeat(req: SessionHeartbeatRequest):
     await session_registry.heartbeat(req.session_id)
     run_records.session_seen(req.session_id)
   return {"type": "session_heartbeat"}
+
+
+@app.post("/api/v1/sessions/{session_id}/finish")
+async def finish_session(session_id: str, _: FinishSessionRequest | None = None):
+  """ServiceClient.close() — end the session so its workers can be reaped promptly."""
+  await session_registry.finish(session_id)
+  return {"status": "ok"}
 
 
 @app.post("/api/v1/create_model")
