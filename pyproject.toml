@@ -55,6 +55,7 @@ gpu = [
 vllm = [
     "torch; sys_platform == 'linux'",
     "torchaudio; sys_platform == 'linux'",
+    "torchcodec; sys_platform == 'linux'",
     "torchvision; sys_platform == 'linux'",
     "torch-c-dlpack-ext; sys_platform == 'linux'",
     "vllm==0.32.0; sys_platform == 'linux'",
@@ -132,6 +133,9 @@ torch = [
     { index = "torch-gpu", extra = "vllm", marker = "sys_platform == 'linux'" },
 ]
 torchaudio = [
+    { index = "torch-gpu", extra = "vllm", marker = "sys_platform == 'linux'" },
+]
+torchcodec = [
     { index = "torch-gpu", extra = "vllm", marker = "sys_platform == 'linux'" },
 ]
 torchvision = [
