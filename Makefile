@@ -375,7 +375,6 @@ release-bundle:
 	@rm -rf $(DIST_DIR) && mkdir -p $(DIST_DIR)
 	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/lora VERSION=$(VERSION) > $(DIST_DIR)/openrl-lora.yaml
 	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/fft VERSION=$(VERSION) > $(DIST_DIR)/openrl-fft.yaml
-	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/tpu VERSION=$(VERSION) > $(DIST_DIR)/openrl-tpu.yaml
 	@$(MAKE) --no-print-directory skill-bundle VERSION=$(VERSION)
 	@cd $(DIST_DIR) && { command -v sha256sum >/dev/null && sha256sum *.yaml *.tar.gz || shasum -a 256 *.yaml *.tar.gz; } > checksums.sha256
 

@@ -141,8 +141,8 @@ In scheduler mode these variables on the API server set up the worker pods:
 
 | Env var | Default | What it does |
 | --- | --- | --- |
-| `OPEN_RL_TPU_TRAINER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-trainer:latest` | Image for TPU trainer pods, built from `src/server/Dockerfile.tpu`. The `k8s/deploy/tpu` overlay pins it through the `open-rl-images` ConfigMap. |
-| `OPEN_RL_TPU_SAMPLER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-sampler:latest` | Image for TPU sampler pods, built from `src/server/Dockerfile.tpu_sampler`, for both LoRA and full fine-tuning. Pinned by the same overlay. |
+| `OPEN_RL_TPU_TRAINER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-trainer:latest` | Image for TPU trainer pods, built from `src/server/Dockerfile.tpu`. `k8s/deploy/base` pins it through the `open-rl-images` ConfigMap. |
+| `OPEN_RL_TPU_SAMPLER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-sampler:latest` | Image for TPU sampler pods, built from `src/server/Dockerfile.tpu_sampler`, for both LoRA and full fine-tuning. Pinned by `k8s/deploy/base`. |
 | `OPEN_RL_GPU_WORKER_ENV_CONFIGMAP` | unset | ConfigMap whose entries become env vars on GPU worker pods. |
 | `OPEN_RL_TPU_WORKER_ENV_CONFIGMAP` | unset | ConfigMap whose entries become env vars on TPU worker pods: `VLLM_MAX_MODEL_LEN`, `VLLM_MAX_NUM_SEQS`, `OPEN_RL_TRAIN_TOKEN_BUDGET` and `VLLM_GPU_MEMORY_UTILIZATION` are the usual ones. Pods read it when they are created. |
 
@@ -152,9 +152,10 @@ On Kubernetes the release bundles set these variables. The API server runs with
 `REDIS_URL` and `OPEN_RL_WORKER_MANAGER=scheduler`; it creates a `Workload` for
 each trainer and sampler, and the OpenRL scheduler starts their pods. The API
 server writes each worker's environment into the `Workload`'s pod template, so
-there are no worker deployments to configure by hand. The `k8s/deploy/tpu`
-overlay adds the two TPU image variables to `k8s/deploy/fft`; it serves
-TPU-only clusters and clusters with both GPU and TPU nodes.
+there are no worker deployments to configure by hand. Both release bundles
+(`openrl-lora.yaml` and `openrl-fft.yaml`) carry the GPU and TPU worker image
+variables from `k8s/deploy/base`, so the same deployment serves GPU-only,
+TPU-only, and mixed GPU+TPU clusters.
 
 ## Sampling pools
 
