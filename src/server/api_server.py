@@ -599,16 +599,6 @@ async def _extract_and_persist_model_metadata(
   fft_settings = {"weight_sync": settings.weight_sync, "fft_seed": settings.fft_seed, "fft_cpu_offload": settings.fft_cpu_offload}
   if fine_tuning_type != "full" and (given := [name for name, value in fft_settings.items() if value is not None]):
     raise ValueError(", ".join(f"{SETTINGS_PREFIX}{name}" for name in given) + " applies to fine_tuning_type=full only")
-  weight_sync = settings.weight_sync or "delta"
-  # A TPU sampler holds its linear weights transposed, so sparse patches in
-  # checkpoint coordinates cannot apply; it reloads full checkpoints instead.
-  if fine_tuning_type == "full" and settings.sampler_accel_prefs == "tpu" and weight_sync != "full":
-    print(f"[API_SERVER] weight sync {weight_sync} -> full: a TPU sampler reloads full checkpoints")
-    weight_sync = "full"
-  weight_sync_cfg = WeightSyncConfig(strategy=weight_sync)
-  # Nothing parks an exclusive trainer, so it stays on the GPU.
-  cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not settings.exclusive
-  full_config = FFTConfig(seed=settings.fft_seed, cpu_offload=cpu_offload, weight_sync_strategy=weight_sync_cfg.strategy).model_dump()
   # Without a worker manager one static runtime serves every model.
   if settings.exclusive and worker_manager is None:
     raise ValueError("openrl.exclusive needs a server that launches workers per model")
@@ -620,6 +610,10 @@ async def _extract_and_persist_model_metadata(
     raise ValueError("A trainer image needs a server that launches workers as pods")
   if settings.trainer_backend == "automodel" and fine_tuning_type != "lora":
     raise ValueError("The automodel trainer supports LoRA only")
+  if "tpu" in (settings.trainer_accel_prefs, settings.sampler_accel_prefs) and (
+    worker_manager is None or isinstance(worker_manager, LocalWorkerManager)
+  ):
+    raise ValueError("TPU workers need a server that launches workers as pods")
   check_supported(fine_tuning_type, settings.trainer_backend, settings.trainer_accel_prefs, settings.sampler_accel_prefs, settings.exclusive)
   if settings.trainer_device_count > 1 and settings.trainer_backend != "automodel":
     raise ValueError("openrl.trainer_device_count above 1 needs openrl.trainer_backend=automodel")
@@ -627,6 +621,16 @@ async def _extract_and_persist_model_metadata(
     raise ValueError("openrl.trainer_device_count above 1 needs a server that launches workers as pods")
   if settings.trainer_device_count % settings.trainer_cp:
     raise ValueError(f"openrl.trainer_cp={settings.trainer_cp} must divide openrl.trainer_device_count={settings.trainer_device_count}")
+  weight_sync = settings.weight_sync or "delta"
+  # A TPU sampler holds its linear weights transposed, so sparse patches in
+  # checkpoint coordinates cannot apply; it reloads full checkpoints instead.
+  if fine_tuning_type == "full" and settings.sampler_accel_prefs == "tpu" and weight_sync != "full":
+    print(f"[API_SERVER] weight sync {weight_sync} -> full: a TPU sampler reloads full checkpoints")
+    weight_sync = "full"
+  weight_sync_cfg = WeightSyncConfig(strategy=weight_sync)
+  # Nothing parks an exclusive trainer, so it stays on the GPU.
+  cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not settings.exclusive
+  full_config = FFTConfig(seed=settings.fft_seed, cpu_offload=cpu_offload, weight_sync_strategy=weight_sync_cfg.strategy).model_dump()
   model_id = model_id or str(uuid.uuid4())
   meta_obj = TrainingModelMetadata(
     base_model=base_model,
