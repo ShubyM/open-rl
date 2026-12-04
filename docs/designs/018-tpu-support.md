@@ -15,7 +15,8 @@ fine-tuning. No weight format is converted.
 
 A client asks for TPU with a preference on the model, and the API server and
 the scheduler do the rest: the API server builds the worker from a TPU image
-and the scheduler places it on a TPU node through GKE's TPU device plugin.
+and the scheduler places it on a TPU node through GKE's TPU device plugin
+rather than the TPU DRA driver (section 4 explains why).
 GPU code paths are unchanged, and a cluster can hold GPU and TPU nodes under
 one deployment.
 
@@ -103,6 +104,24 @@ inventory, estimating each worker's memory, and building a ResourceClaim that
 asks for devices of the right size. TPU keeps the estimate and the fit check
 and replaces the claim with a plain pod request, served by the TPU device
 plugin that GKE runs on every TPU node. No driver is installed for TPU.
+
+**Why the device plugin instead of DRA.** GPU placement uses DRA, but TPU
+placement does not use the community TPU DRA driver
+(`kubernetes-sigs/dra-driver-google-tpu`) for three reasons:
+
+- **No TPU v7 support.** Upstream does not support v7 and is not prioritizing
+  it; running v7 on the driver requires maintaining a fork and turning node
+  auto-repair off.
+- **Alpha maturity.** It is an extra component to install from a staging image,
+  whereas GKE's TPU device plugin is built into every TPU node.
+- **No practical benefit today.** The driver still grants whole nodes only, and
+  TPU workers use none of the DRA features GPU workers rely on (shared claims,
+  seats, time slicing).
+
+TPU placement can switch to DRA once those gaps are closed: when the upstream
+driver matures past alpha, supports current TPU generations (including v7)
+without a fork, and provides capabilities the device plugin cannot (such as
+per-chip allocation or device sharing).
 
 **TPU nodes are read from the nodes themselves.** GKE publishes a TPU node's
 chips as a resource on the node and its generation and topology as node
