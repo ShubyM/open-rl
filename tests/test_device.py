@@ -153,6 +153,11 @@ class TestLoadFFTModel(unittest.TestCase):
   def test_several_gpus_split_the_model(self) -> None:
     self.load(torch.device("cuda", 0), gpus=2, bf16=True).assert_called_once_with("tiny/model", dtype=torch.bfloat16, device_map="auto")
 
+  def test_non_cuda_device_keeps_device_map_when_gpus_are_visible(self) -> None:
+    for device, expected_dtype in [(torch.device("cpu"), torch.float32), (SimpleNamespace(type="tpu"), torch.bfloat16)]:
+      with self.subTest(device=device):
+        self.load(device, gpus=2, bf16=True).assert_called_once_with("tiny/model", dtype=expected_dtype, device_map=device)
+
   def test_restore_from_state_uses_the_same_dtype(self) -> None:
     with device_env("cpu"):
       worker = FFTTrainingWorker()

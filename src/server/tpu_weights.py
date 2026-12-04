@@ -16,6 +16,20 @@ def flipped_modules(model: torch.nn.Module) -> list[torch.nn.Module]:
   return [module for module in model.modules() if getattr(module, FLIPPED_ATTR, False)]
 
 
+def remember_flipped(model: torch.nn.Module, known: list[torch.nn.Module]) -> list[torch.nn.Module]:
+  """Add any newly flagged layers to known and return it.
+
+  A failed reload leaves flags clear, so keeping every layer the TPU platform
+  has marked ensures retries still verify all of them and reject sparse deltas.
+  """
+  seen = {id(module) for module in known}
+  for module in flipped_modules(model):
+    if id(module) not in seen:
+      seen.add(id(module))
+      known.append(module)
+  return known
+
+
 def clear_flipped(modules: list[torch.nn.Module]) -> None:
   for module in modules:
     setattr(module, FLIPPED_ATTR, False)
