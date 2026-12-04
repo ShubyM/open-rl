@@ -265,3 +265,94 @@ func TestTPUWorkerWaitsWithoutAFreeOrFittingNode(t *testing.T) {
 		t.Errorf("status = %+v, want Pending and Unschedulable", status)
 	}
 }
+
+// A TPU node whose available host memory cannot hold the worker's pod request
+// is skipped even if its chips are smaller, so a larger-host shape is chosen
+// instead of creating an unschedulable pod. Foreign pods count against the
+// node's host memory, while a busy OpenRL TPU worker pod on that node does not
+// disqualify the shape from queueing in kube-scheduler.
+func TestTPUShapeChecksHostMemoryFitAndPreservesQueueing(t *testing.T) {
+	v5e := tpuNodeOf("tpu-v5e", "tpu-v5-lite-podslice", "2x2", 4)[0].(*corev1.Node)
+	v5e.Status.Allocatable[corev1.ResourceMemory] = resource.MustParse("64Gi")
+	v6e := tpuNodeOf("tpu-v6e", "tpu-v6e-slice", "2x2", 4)[0].(*corev1.Node)
+	v6e.Status.Allocatable[corev1.ResourceMemory] = resource.MustParse("256Gi")
+
+	// 12Gi accelerator fits v5e (16Gi), but 128Gi host memory fits only v6e.
+	bigHost := tpuWorker("big-host", "model-a")
+	bigHost.Spec.Accelerator.Memory = resource.MustParse("12Gi")
+	bigHost.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("128Gi"),
+	}
+
+	// Foreign system pod consuming 20Gi leaves 44Gi on v5e.
+	daemon := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-daemon", Namespace: "kube-system"},
+		Spec: corev1.PodSpec{
+			NodeName: "tpu-v5e",
+			Containers: []corev1.Container{{
+				Name:      "agent",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("20Gi")}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Busy managed TPU worker pod holding 40Gi on v5e must NOT prevent a second
+	// 40Gi worker from selecting v5e and queueing in kube-scheduler.
+	busyWorkerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "orw-existing",
+			Namespace: testNamespace,
+			Labels:    map[string]string{LabelWorker: "existing", LabelRole: string(openrlv1alpha1.RoleTrainer)},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "tpu-v5e",
+			Containers: []corev1.Container{{
+				Name:      "worker",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("40Gi")}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	queued := tpuWorker("queued", "model-b")
+	queued.Spec.Accelerator.Memory = resource.MustParse("12Gi")
+	queued.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("40Gi"),
+	}
+
+	// 50Gi exceeds v5e's 44Gi after the 20Gi daemon, so it must pick v6e.
+	overDaemon := tpuWorker("over-daemon", "model-c")
+	overDaemon.Spec.Accelerator.Memory = resource.MustParse("12Gi")
+	overDaemon.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("50Gi"),
+	}
+
+	// 300Gi fits neither node's host memory and stays Pending without a pod.
+	tooBigHost := tpuWorker("too-big-host", "model-d")
+	tooBigHost.Spec.Accelerator.Memory = resource.MustParse("12Gi")
+	tooBigHost.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("300Gi"),
+	}
+
+	r := newReconciler(t, v5e, v6e, daemon, busyWorkerPod, bigHost, queued, overDaemon, tooBigHost)
+	for _, name := range []string{"big-host", "queued", "over-daemon", "too-big-host"} {
+		runReconcile(t, r, name)
+	}
+
+	if got := getPod(t, r, "orw-big-host").Spec.NodeSelector[NodeLabelTPUAccelerator]; got != "tpu-v6e-slice" {
+		t.Errorf("big-host selects %q, want tpu-v6e-slice", got)
+	}
+	if got := getPod(t, r, "orw-queued").Spec.NodeSelector[NodeLabelTPUAccelerator]; got != "tpu-v5-lite-podslice" {
+		t.Errorf("queued selects %q, want tpu-v5-lite-podslice (must still queue while TPU is busy)", got)
+	}
+	if got := getPod(t, r, "orw-over-daemon").Spec.NodeSelector[NodeLabelTPUAccelerator]; got != "tpu-v6e-slice" {
+		t.Errorf("over-daemon selects %q, want tpu-v6e-slice", got)
+	}
+	if pod := getPod(t, r, "orw-too-big-host"); pod != nil {
+		t.Errorf("too-big-host created a pod when no TPU node fits its host memory")
+	}
+	if status := getWorker(t, r, "too-big-host").Status; status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(status.Reason, "host memory") {
+		t.Errorf("too-big-host status = %+v, want Pending mentioning host memory", status)
+	}
+}
