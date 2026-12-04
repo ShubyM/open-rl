@@ -1,5 +1,0 @@
-images:
-  - path: data/tpu-trainer
-    kind: ConfigMap
-  - path: data/tpu-sampler
-    kind: ConfigMap
