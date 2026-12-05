@@ -5,8 +5,15 @@ import asyncio
 import chz
 import tinker
 import tinker_cookbook.renderers as renderers
+from tinker.types import LossFnType
 from tinker_cookbook.recipes.math_rl.train import CLIConfig, cli_main
 from tinker_cookbook.renderers.base import Message, RenderContext, RenderedMessage, parse_response_for_stop_token
+
+
+@chz.chz
+class OpenRLCLIConfig(CLIConfig):
+  # tinker-cookbook 0.7.1 defaults to stable_reinforce, which OpenRL's trainer does not implement.
+  loss_fn: LossFnType = "importance_sampling"
 
 
 class Gemma4Renderer(renderers.Renderer):
@@ -40,5 +47,5 @@ class Gemma4Renderer(renderers.Renderer):
 renderers.register_renderer("gemma4", lambda tokenizer, img_proc=None: Gemma4Renderer(tokenizer))
 
 if __name__ == "__main__":
-  cli_config = chz.entrypoint(CLIConfig)
+  cli_config = chz.entrypoint(OpenRLCLIConfig)
   asyncio.run(cli_main(cli_config))

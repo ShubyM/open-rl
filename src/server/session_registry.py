@@ -48,6 +48,10 @@ class SessionRegistry:
   async def live(self, session_id: str) -> bool:
     return await self.state.get_value(f"open_rl:session:{session_id}") is not None
 
+  async def finish(self, session_id: str) -> None:
+    """Mark a session finished so its owners can be reaped without waiting for the TTL."""
+    await self.state.delete_values(f"open_rl:session:{session_id}")
+
   async def attach(self, session_id: str, owner: str) -> None:
     """The session is using this owner's workers from now on."""
     await self.heartbeat(session_id)
