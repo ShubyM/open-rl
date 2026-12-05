@@ -25,9 +25,12 @@ class SamplerBatchLimitsTest(unittest.TestCase):
 
     tpu = SimpleNamespace(get_device_properties=lambda index: SimpleNamespace(total_memory=192 * GIB))
     with (
+      patch.dict(os.environ, {}, clear=False),
       patch.object(torch.accelerator, "current_accelerator", return_value=torch.device("cpu")),
       patch.object(torch, "get_device_module", return_value=tpu),
     ):
+      os.environ.pop("VLLM_MAX_NUM_SEQS", None)
+      os.environ.pop("VLLM_MAX_NUM_BATCHED_TOKENS", None)
       self.assertEqual(detected_device_memory_bytes(), 192 * GIB)
       self.assertEqual(sampler_batch_limits()["max_num_seqs"], 256)
     with patch.object(torch.accelerator, "current_accelerator", return_value=None):

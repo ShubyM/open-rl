@@ -90,7 +90,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
 
   def _load_causal_lm(self, path: str) -> PreTrainedModel:
     # Several GPUs split the model with device_map="auto".
-    num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    num_gpus = torch.cuda.device_count() if self.device.type == "cuda" and torch.cuda.is_available() else 0
     device_map = "auto" if num_gpus > 1 else self.device
     return AutoModelForCausalLM.from_pretrained(path, dtype=model_dtype(self.device), device_map=device_map)
 
