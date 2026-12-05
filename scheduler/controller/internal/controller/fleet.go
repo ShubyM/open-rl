@@ -198,10 +198,12 @@ func productOf(device *resourcev1.Device) string {
 
 // foreignHostBytes sums, per node, the memory requests of pods this
 // controller did not place: anything outside the worker namespace, and
-// anything in it not bound to one of our claims. Worker pods are already on
-// the ledger as seats. Finished pods hold nothing. The request follows
-// kube-scheduler's arithmetic: the larger of the containers' sum and any
-// single init container, plus the pod overhead.
+// anything in it that is not one of our worker pods. GPU worker pods are
+// already on the ledger as seats, and TPU worker pods hold a whole node until
+// they exit (so their memory must not disqualify the node shape from queueing).
+// Finished pods hold nothing. The request follows kube-scheduler's arithmetic:
+// the larger of the containers' sum and any single init container, plus the
+// pod overhead.
 func foreignHostBytes(pods []corev1.Pod, namespace string) map[string]int64 {
 	reserved := map[string]int64{}
 	for i := range pods {
@@ -209,7 +211,7 @@ func foreignHostBytes(pods []corev1.Pod, namespace string) map[string]int64 {
 		if pod.Spec.NodeName == "" || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if pod.Namespace == namespace && pod.Labels[LabelClaim] != "" {
+		if pod.Namespace == namespace && (pod.Labels[LabelClaim] != "" || pod.Labels[LabelWorker] != "") {
 			continue
 		}
 		reserved[pod.Spec.NodeName] += podHostRequestBytes(pod)

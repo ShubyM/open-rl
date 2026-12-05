@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
 
 	corev1 "k8s.io/api/core/v1"
@@ -86,7 +87,12 @@ func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementS
 	}
 	shape := tpuShape(scope.request, scope.fleet)
 	if shape == nil {
-		reason := placement.Explain(scope.request, scope.fleet, "")
+		detail := ""
+		if scope.request.HostRequestBytes > 0 && tpuHasDeviceFit(scope.request, scope.fleet) {
+			detail = fmt.Sprintf("needs %dGi host memory; no TPU node has enough available host memory",
+				placement.CeilGiB(scope.request.HostRequestBytes))
+		}
+		reason := placement.Explain(scope.request, scope.fleet, detail)
 		if r.expired(scope.worker) {
 			return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "Unsatisfiable", reason)
 		}
@@ -106,13 +112,13 @@ func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementS
 	})
 }
 
-// tpuShape is the smallest TPU node that holds the request, standing for
-// every node of its shape: least memory per chip, then fewest chips. Nil when
-// no node holds it.
+// tpuShape is the smallest TPU node that holds the request's accelerator and
+// host memory, standing for every node of its shape: least memory per chip,
+// then fewest chips. Nil when no node holds it.
 func tpuShape(request placement.Request, fleet *placement.Fleet) *placement.Node {
 	var best *placement.Node
 	for _, node := range fleet.Nodes {
-		if !node.Serves(request) || request.DevicesOn(node) == 0 {
+		if !node.Serves(request) || request.DevicesOn(node) == 0 || !tpuHostFits(request, node) {
 			continue
 		}
 		if best == nil || tpuShapeLess(node, best) {
@@ -120,6 +126,24 @@ func tpuShape(request placement.Request, fleet *placement.Fleet) *placement.Node
 		}
 	}
 	return best
+}
+
+// tpuHostFits reports whether the node's available host memory (excluding
+// foreign system pods) holds the worker's host-memory request. A node
+// reporting no allocatable memory skips the check, matching GPU placement.
+func tpuHostFits(request placement.Request, node *placement.Node) bool {
+	return node.HostMemoryBytes <= 0 || node.HostReservedBytes+request.HostRequestBytes <= node.HostMemoryBytes
+}
+
+// tpuHasDeviceFit reports whether any TPU node satisfies the request's role
+// and accelerator memory, regardless of host memory.
+func tpuHasDeviceFit(request placement.Request, fleet *placement.Fleet) bool {
+	for _, node := range fleet.Nodes {
+		if node.Serves(request) && request.DevicesOn(node) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func tpuShapeLess(a, b *placement.Node) bool {
