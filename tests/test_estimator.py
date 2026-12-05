@@ -56,17 +56,18 @@ class FootprintTest(unittest.TestCase):
     self.assertEqual(big.host_limit_bytes, big.host_request_bytes)
 
   def test_tpu_host_memory_covers_the_measured_peaks(self) -> None:
-    # v6e, 100 steps: peak working set of the LoRA trainer and peak RSS of the
-    # sampler, in GiB.
+    # Measured peak working set of the LoRA trainer on v6e and peak anonymous
+    # RSS of the sampler (including cold torch.compile on v7x), in GiB.
     measured = {
+      ("Qwen/Qwen2.5-0.5B", "sampler"): 9.9,
       ("Qwen/Qwen3-0.6B", "trainer"): 19.1,
-      ("Qwen/Qwen3-0.6B", "sampler"): 6.5,
       ("google/gemma-4-E2B-it", "trainer"): 18.6,
       ("google/gemma-4-E2B-it", "sampler"): 10.6,
     }
     for (model, role), peak in measured.items():
       fp = footprint(model, "lora", role, accelerator="tpu")
-      self.assertTrue(peak * GIB < fp.host_request_bytes <= 2 * peak * GIB, f"{model} {role} {fp}")
+      self.assertGreater(fp.host_request_bytes, peak * GIB, f"{model} {role} {fp}")
+      self.assertLessEqual(fp.host_request_bytes, 3 * peak * GIB, f"{model} {role} {fp}")
       self.assertEqual(fp.host_limit_bytes, fp.host_request_bytes)
 
   def test_tpu_keeps_the_gpu_device_figure(self) -> None:

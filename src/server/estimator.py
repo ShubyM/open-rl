@@ -84,10 +84,12 @@ SAMPLER_KV_TOKENS = 8 * 8192  # eight max-length requests in flight
 # plus process overhead. Measured: 0.5B trainer 28Gi, sampler 20Gi; 8B FFT
 # sampler 39Gi steady; 7B FFT trainer OOM-killed at 110Gi.
 HOST_BYTES_PER_PARAM = {("full", "trainer"): 14, ("lora", "trainer"): 2, ("full", "sampler"): 2, ("lora", "sampler"): 2}
-# TPU entries: largest measured overhead on v6e plus 25%. The trainer figure
-# is its working set; the sampler's is its RSS, since its working set is
-# checkpoint page cache the kernel reclaims under the limit.
-HOST_OVERHEAD_BYTES = {("gpu", "trainer"): 20 * GIB, ("gpu", "sampler"): 24 * GIB, ("tpu", "trainer"): 23 * GIB, ("tpu", "sampler"): 7 * GIB}
+# TPU entries: largest measured overhead plus headroom. The trainer figure
+# is its working set on v6e; the sampler figure covers cold torch.compile
+# anonymous RSS on v7x (measured 9.9 GiB anon / 18.6 GiB working set on
+# Qwen2.5-0.5B at the 16384-token / 256-seq tier, which OOM-killed an 8 GiB
+# pod limit) while staying well within a 48 GB v5e node's host memory.
+HOST_OVERHEAD_BYTES = {("gpu", "trainer"): 20 * GIB, ("gpu", "sampler"): 24 * GIB, ("tpu", "trainer"): 23 * GIB, ("tpu", "sampler"): 16 * GIB}
 # Limits equal requests. Placement admits pods by request, so a pod that
 # could burst past it can push a co-seated neighbour into the kernel's OOM
 # killer; an 8B FFT sampler ran at 39Gi against a 34Gi request.
