@@ -310,7 +310,8 @@ class Settings(BaseModel):
     default=None,
     description=(
       "The precision mode of the vLLM sampler: bfloat16, float32, fp8 "
-      "(platform-appropriate FP8; on TPU uses vLLM-TPU online FP8), fp8_per_block (GPU-only), or fp8_per_tensor (GPU-only)."
+      "(platform-appropriate FP8; on TPU uses vLLM-TPU online FP8, on GPU uses blockwise FP8), "
+      "fp8_per_block (GPU-only), or fp8_per_tensor (GPU-only)."
     ),
   )
   recipe: Literal["rl", "sft"] | None = Field(
