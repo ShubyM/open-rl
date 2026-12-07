@@ -38,10 +38,12 @@ spec:
 ---
 apiVersion: kueue.x-k8s.io/v1beta1
 kind: LocalQueue
-metadata: { name: gang-lq, namespace: open-rl }
+metadata: { name: gang-lq, namespace: openrl-system }
 spec: { clusterQueue: openrl-cq }
 ```
 
+See [Gang Scheduling with Kueue](../setup/kueue.md) for Kueue installation and DRA `deviceClassMappings` setup.
+
 ## Caveats
 
-Kueue node-level TAS is intentionally omitted for now because Kueue v0.21 TAS reads `node.Status.Allocatable` instead of DRA `ResourceSlices`. TPU workloads use GKE's `google.com/tpu` extended resource directly (no DRA or `ResourceClaimTemplate`), so they avoid that conflict and only need the queue and `PodGroup` labels applied on the TPU pod path.
+Kueue integration is currently GPU-only: TPU clusters and mixed GPU/TPU clusters are not supported yet (setting `OPEN_RL_KUEUE_QUEUE` breaks TPU workloads until queue/PodGroup wiring on the TPU pod path is implemented and validated). Kueue node-level TAS is also omitted for now because Kueue v0.21 TAS reads `node.Status.Allocatable` instead of DRA `ResourceSlices`.

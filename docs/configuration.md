@@ -108,6 +108,21 @@ each trainer and sampler, and the OpenRL scheduler starts their pods. The API
 server writes each worker's environment into the `Workload`'s pod template, so
 there are no worker deployments to configure by hand.
 
+### Queueing and gang scheduling (optional)
+
+Kueue is optional (and currently GPU-only — TPU and mixed GPU/TPU clusters are
+not supported yet): leave `OPEN_RL_KUEUE_QUEUE` unset and GPU nodes without
+`openrl.io/kueue=true` to run directly on `open-rl-scheduler`. To enable
+cluster queueing and gang admission for dedicated RL runs, install Kueue, label
+Kueue-managed GPU nodes with `openrl.io/kueue=true`, and set
+`OPEN_RL_KUEUE_QUEUE`. See [Kueue setup](setup/kueue.md) and
+[the gang-scheduling design](designs/019-kueue-gang-scheduling.md).
+
+| Env var | Default | What it does |
+| --- | --- | --- |
+| `OPEN_RL_KUEUE_QUEUE` | unset | Kueue `LocalQueue` name stamped as `spec.queueName` on `exclusive: true` Workloads. Active dedicated RL runs also form a trainer+sampler `podGroup`. |
+| `OPEN_RL_PRIORITY_CLASS` | unset | Optional Kubernetes `PriorityClass` stamped as `spec.priorityClassName` on queued Workloads. |
+
 ## Sampling pools
 
 Sampling goes through sampling pools. A pool serves one FFT job, one exclusive
