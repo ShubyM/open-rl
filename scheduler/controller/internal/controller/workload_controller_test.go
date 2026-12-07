@@ -1400,16 +1400,21 @@ func TestWorkerStatusRecordsItsPlacementInterval(t *testing.T) {
 	}
 }
 
-func TestExclusiveWorkloadUsesResourceClaimTemplate(t *testing.T) {
+func TestExclusiveWorkloadUsesClaimTemplateAndStampsKueuePodGroup(t *testing.T) {
 	trainer := trainerWorker("hero-trainer", "qwen-8b")
 	trainer.Spec.Exclusive = true
 	// Even if the input pod template carries openrl.io/claim, template-backed
 	// pods must strip it so foreignHostBytes accounts for their host memory.
 	trainer.Spec.Template.Labels = map[string]string{LabelClaim: "inherited-claim"}
+	trainer.Spec.QueueName = "gang-lq"
+	trainer.Spec.PodGroup = "gang-hero"
+	trainer.Spec.PodGroupSize = 2
+	trainer.Spec.PriorityClassName = "interactive"
 
 	r := newReconciler(t, append(enabledNode(), trainer)...)
 	settle(t, r, trainer.Name)
 
+	// Exclusive workload uses ResourceClaimTemplate, zero ClaimLedgers.
 	var ledgers openrlv1alpha1.ClaimLedgerList
 	if err := r.List(context.Background(), &ledgers, client.InNamespace(testNamespace)); err != nil {
 		t.Fatal(err)
@@ -1437,15 +1442,63 @@ func TestExclusiveWorkloadUsesResourceClaimTemplate(t *testing.T) {
 	if pod.Labels[LabelClaim] != "" {
 		t.Fatalf("exclusive template pod should not stamp %s (must count in foreignHostBytes), got %q", LabelClaim, pod.Labels[LabelClaim])
 	}
+	if pod.Labels[kueueQueueLabel] != "gang-lq" || pod.Labels[kueuePodGroupLabel] != "gang-hero" {
+		t.Fatalf("kueue labels = %+v", pod.Labels)
+	}
+	if pod.Annotations[kueuePodGroupTotalCountAnno] != "2" || pod.Annotations[kueuePodGroupRetriableAnno] != "false" {
+		t.Fatalf("kueue annotations = %+v", pod.Annotations)
+	}
+	if pod.Spec.PriorityClassName != "interactive" {
+		t.Fatalf("priorityClassName = %q, want interactive", pod.Spec.PriorityClassName)
+	}
+
+	// While Kueue holds scheduling gates, Workload stays Pending with SchedulingGated
+	// and leaves ClaimName unset.
+	pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+	if err := r.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, trainer.Name)
+	if w := getWorker(t, r, trainer.Name); w.Status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(w.Status.Reason, "SchedulingGated") || w.Status.ClaimName != "" {
+		t.Fatalf("gated status = (%q, %q, claim=%q), want Pending / SchedulingGated / empty claim", w.Status.Phase, w.Status.Reason, w.Status.ClaimName)
+	}
+
+	// Time spent SchedulingGated must NOT immediately trigger PlacementTimeout
+	// once Kueue removes the gate: clearing the gate resets Placed's transition
+	// time immediately even before kube-scheduler writes an Unschedulable verdict.
+	wGated := getWorker(t, r, trainer.Name)
+	wGated.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	if err := r.Status().Update(context.Background(), wGated); err != nil {
+		t.Fatal(err)
+	}
+	r.PlacementTimeout = 5 * time.Minute
+	pod = getPod(t, r, "orw-"+trainer.Name)
+	pod.Spec.SchedulingGates = nil
+	if err := r.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, trainer.Name)
+	if w := getWorker(t, r, trainer.Name); isSchedulingGated(w) || w.Status.Phase != openrlv1alpha1.PhasePlacing {
+		t.Fatalf("after gate cleared: phase=%q conditions=%+v, want Placing with non-gated condition", w.Status.Phase, w.Status.Conditions)
+	}
+	markUnschedulable(t, r, trainer.Name, time.Now())
+	runReconcile(t, r, trainer.Name)
+	if w := getWorker(t, r, trainer.Name); w.Status.Phase != openrlv1alpha1.PhasePending {
+		t.Fatalf("first Unschedulable right after SchedulingGated: phase = %q (reason=%q), want Pending (clock reset)", w.Status.Phase, w.Status.Reason)
+	}
+	r.PlacementTimeout = 0
 
 	// Simulate pod binding to a node BEFORE ResourceClaimStatuses populates, then
 	// ResourceClaimStatuses populating on a subsequent reconcile: trackPlacement
 	// must NOT treat "" -> generatedClaimName as a claim move/release.
+	pod = getPod(t, r, "orw-"+trainer.Name)
 	pod.Spec.NodeName = testNode
-	pod.Status.Phase = corev1.PodRunning
 	if err := r.Update(context.Background(), pod); err != nil {
 		t.Fatal(err)
 	}
+	pod = getPod(t, r, "orw-"+trainer.Name)
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+	pod.Status.Phase = corev1.PodRunning
 	if err := r.Status().Update(context.Background(), pod); err != nil {
 		t.Fatal(err)
 	}
@@ -1481,6 +1534,7 @@ func TestExclusiveWorkloadUsesResourceClaimTemplate(t *testing.T) {
 		t.Fatalf("replacement pod status = %+v, want cleared ClaimName/NodeName and ReleasedAt set", replaced)
 	}
 
+	// Teardown deletes Pod and ResourceClaimTemplate cleanly.
 	if err := r.Delete(context.Background(), getWorker(t, r, trainer.Name)); err != nil {
 		t.Fatal(err)
 	}
@@ -1516,5 +1570,68 @@ func TestExclusiveWorkloadWaitsForTerminatingClaimTemplate(t *testing.T) {
 	st := getWorker(t, r, trainer.Name).Status
 	if st.Phase != openrlv1alpha1.PhasePending || !strings.Contains(st.Reason, "WaitingForPredecessorClaim") {
 		t.Fatalf("status = %+v, want Pending WaitingForPredecessorClaim", st)
+	}
+}
+
+func TestNonExclusiveWorkloadRejectsQueueFields(t *testing.T) {
+	fft := trainerWorker("shared-fft", "qwen-8b")
+	fft.Spec.Exclusive = false
+	fft.Spec.QueueName = "gang-lq"
+	r := newReconciler(t, append(enabledNode(), fft)...)
+	runReconcile(t, r, fft.Name)
+	if w := getWorker(t, r, fft.Name); w.Status.Phase != openrlv1alpha1.PhaseFailed {
+		t.Fatalf("non-exclusive workload with queueName phase = %q, want Failed", w.Status.Phase)
+	}
+}
+
+func TestExclusivePodGroupRequiresQueueName(t *testing.T) {
+	trainer := trainerWorker("gang-no-queue", "qwen-8b")
+	trainer.Spec.Exclusive = true
+	trainer.Spec.PodGroup = "gang-hero"
+	trainer.Spec.PodGroupSize = 2
+	r := newReconciler(t, append(enabledNode(), trainer)...)
+	runReconcile(t, r, trainer.Name)
+	if w := getWorker(t, r, trainer.Name); w.Status.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(w.Status.Reason, "spec.queueName") {
+		t.Fatalf("podGroup without queueName status = (%q, %q), want Failed mentioning spec.queueName", w.Status.Phase, w.Status.Reason)
+	}
+}
+
+func TestSharedWorkloadAppliesPriorityClassName(t *testing.T) {
+	fft := trainerWorker("shared-priority", "qwen-8b")
+	fft.Spec.Exclusive = false
+	fft.Spec.PriorityClassName = "interactive"
+	r := newReconciler(t, append(enabledNode(), fft)...)
+	runReconcile(t, r, fft.Name)
+	pod := getPod(t, r, "orw-"+fft.Name)
+	if pod == nil {
+		t.Fatal("expected shared worker pod")
+	}
+	if pod.Spec.PriorityClassName != "interactive" {
+		t.Fatalf("shared pod priorityClassName = %q, want interactive", pod.Spec.PriorityClassName)
+	}
+}
+
+func TestQueuedWorkloadDoesNotExpireWhenGateMissed(t *testing.T) {
+	trainer := trainerWorker("missed-gate", "qwen-8b")
+	trainer.Spec.Exclusive = true
+	trainer.Spec.QueueName = "gang-lq"
+	trainer.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+
+	r := newReconciler(t, append(enabledNode(), trainer)...)
+	r.PlacementTimeout = 5 * time.Minute
+	runReconcile(t, r, trainer.Name)
+
+	// Simulate controller missing pod.Spec.SchedulingGates completely while
+	// Kueue held the pod past PlacementTimeout, then seeing Unschedulable right
+	// after admission.
+	w := getWorker(t, r, trainer.Name)
+	w.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	if err := r.Status().Update(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+	markUnschedulable(t, r, trainer.Name, time.Now())
+	runReconcile(t, r, trainer.Name)
+	if got := getWorker(t, r, trainer.Name); got.Status.Phase != openrlv1alpha1.PhasePending {
+		t.Fatalf("first Unschedulable after missed gate: phase = %q (reason=%q), want Pending", got.Status.Phase, got.Status.Reason)
 	}
 }

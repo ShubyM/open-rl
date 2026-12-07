@@ -127,15 +127,31 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return r.place(ctx, &worker, request, fleet)
 }
 
+func validateExclusiveQueue(worker *openrlv1alpha1.Workload) error {
+	if worker.Spec.PodGroup != "" {
+		if worker.Spec.QueueName == "" {
+			return fmt.Errorf("spec.podGroup requires spec.queueName")
+		}
+		if worker.Spec.PodGroupSize < 2 {
+			return fmt.Errorf("spec.podGroup requires spec.podGroupSize >= 2")
+		}
+	}
+	return nil
+}
+
 // placeExclusive places a non-shareable workload (exclusive or MultiGPU) via a
-// GA DRA ResourceClaimTemplate and a plain Pod. Core Kubernetes creates and
-// garbage-collects the Pod-owned ResourceClaim.
+// GA DRA ResourceClaimTemplate and a plain Pod (with optional queue / PodGroup
+// metadata). Core Kubernetes creates and garbage-collects the Pod-owned
+// ResourceClaim, and Kueue DRA accounts templates natively.
 func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv1alpha1.Workload, request placement.Request, fleet *placement.Fleet) (ctrl.Result, error) {
 	if request.Memory <= 0 {
 		return ctrl.Result{}, r.fail(ctx, worker, "InvalidSpec", "spec.accelerator.memory must be a positive quantity")
 	}
 	if err := validateTemplate(worker); err != nil {
 		return ctrl.Result{}, r.fail(ctx, worker, "InvalidTemplate", err.Error())
+	}
+	if err := validateExclusiveQueue(worker); err != nil {
+		return ctrl.Result{}, r.fail(ctx, worker, "InvalidSpec", err.Error())
 	}
 
 	podName := workerPodName(worker)
@@ -186,13 +202,30 @@ func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv
 			status.ClaimName, status.NodeName, status.GPUUUIDs = "", "", nil
 			status.PodName = podName
 			status.Reason = "PodCreated"
+			if worker.Spec.QueueName != "" {
+				setCondition(status, metav1.ConditionFalse, "SchedulingGated", "SchedulingGated: waiting for admission on "+worker.Spec.QueueName)
+			}
+		})
+	}
+
+	if len(pod.Spec.SchedulingGates) > 0 {
+		reason := "SchedulingGated"
+		if worker.Spec.QueueName != "" {
+			reason = "SchedulingGated: waiting for admission on " + worker.Spec.QueueName
+		}
+		return ctrl.Result{}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
+			status.Phase = openrlv1alpha1.PhasePending
+			status.PodName = podName
+			status.Reason = reason
+			setCondition(status, metav1.ConditionFalse, "SchedulingGated", reason)
 		})
 	}
 
 	claimName := generatedClaimName(pod)
 	if detail := unschedulableMessage(pod); detail != "" {
 		reason := placement.Explain(request, fleet, detail)
-		if r.expired(worker) {
+		wasGated := isSchedulingGated(worker)
+		if !wasGated && r.expired(worker) {
 			return ctrl.Result{}, r.fail(ctx, worker, "Unschedulable", reason)
 		}
 		return ctrl.Result{RequeueAfter: r.RetryInterval}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
@@ -267,6 +300,9 @@ func (r *WorkloadReconciler) validatePlacement(ctx context.Context, scope *place
 	}
 	if err := validateTemplate(scope.worker); err != nil {
 		return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "InvalidTemplate", err.Error())
+	}
+	if scope.worker.Spec.QueueName != "" || scope.worker.Spec.PodGroup != "" {
+		return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "InvalidSpec", "queueName and podGroup require exclusive: true")
 	}
 	return placementPhaseResult{}, nil
 }
@@ -857,6 +893,8 @@ func (r *WorkloadReconciler) reportPod(ctx context.Context, worker *openrlv1alph
 		}
 		if phase == openrlv1alpha1.PhaseRunning {
 			setCondition(status, metav1.ConditionTrue, "Placed", "worker is running on "+claimName)
+		} else if phase == openrlv1alpha1.PhasePlacing && isSchedulingGated(worker) {
+			setCondition(status, metav1.ConditionFalse, "Placing", "scheduling gates cleared")
 		}
 	})
 }
@@ -931,11 +969,21 @@ func (r *WorkloadReconciler) expired(worker *openrlv1alpha1.Workload) bool {
 	return time.Since(since) > r.PlacementTimeout
 }
 
+func isSchedulingGated(worker *openrlv1alpha1.Workload) bool {
+	c := apimeta.FindStatusCondition(worker.Status.Conditions, openrlv1alpha1.ConditionPlaced)
+	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == "SchedulingGated"
+}
+
 func setCondition(status *openrlv1alpha1.WorkloadStatus, state metav1.ConditionStatus, reason, message string) {
 	// Kubernetes rejects condition messages over 32KiB; SetStatusCondition
 	// does not truncate.
 	if len(message) > 32768 {
 		message = message[:32768]
+	}
+	// Reset LastTransitionTime when leaving SchedulingGated so time spent
+	// queued in an external scheduler does not eat into PlacementTimeout.
+	if existing := apimeta.FindStatusCondition(status.Conditions, openrlv1alpha1.ConditionPlaced); existing != nil && existing.Reason == "SchedulingGated" && reason != "SchedulingGated" {
+		apimeta.RemoveStatusCondition(&status.Conditions, openrlv1alpha1.ConditionPlaced)
 	}
 	apimeta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:    openrlv1alpha1.ConditionPlaced,
