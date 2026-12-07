@@ -121,6 +121,14 @@ class FFTTrainingWorker(BaseTrainerWorker):
     print(f"Initializing AdamW optimizer for full fine-tuning model with lr={lr}")
     return torch.optim.AdamW(self.trainable_params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
 
+  def set_master_dtype(self, master_dtype: str | None) -> None:
+    """Update the effective master dtype, invalidating any existing optimizer if it changed."""
+    effective = master_dtype if master_dtype is not None else self._default_master_dtype_name
+    if effective != self.master_dtype_name:
+      self.master_dtype_name = effective
+      self.optimizer = None
+      self._opt_shadow.clear()
+
   def create_model(self, base_model_name: str, model_id: str | None = None, config: FFTConfig | None = None) -> None:
     """Load the per-job model if needed, then prepare it for full fine-tuning."""
     explicit_master_dtype: str | None = None
@@ -129,7 +137,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
       if hasattr(config, "weight_sync_strategy") and config.weight_sync_strategy:
         self.set_weight_sync_strategy(config.weight_sync_strategy)
       explicit_master_dtype = config.master_dtype
-    self.master_dtype_name = explicit_master_dtype if explicit_master_dtype is not None else self._default_master_dtype_name
+    self.set_master_dtype(explicit_master_dtype)
     self.load_base_model(base_model_name)
     if config is not None and config.seed is not None:
       torch.manual_seed(config.seed)

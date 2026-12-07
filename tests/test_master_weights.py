@@ -378,6 +378,115 @@ class WorkerEnvAndSizingTest(unittest.TestCase):
       self.assertIsNone(worker.master_dtype_name)
       self.assertIs(type(worker.new_optimizer(lr=1e-4)), torch.optim.AdamW)
 
+  def test_standing_worker_rebuilds_optimizer_only_when_master_dtype_changes(self) -> None:
+    import asyncio
+
+    from server.training_requests_processor import TrainingRequestsProcessor
+    from training import commands
+    from training.types import FFTConfig
+
+    with patch.dict(os.environ, {}, clear=False):
+      os.environ.pop("OPEN_RL_MASTER_DTYPE", None)
+      worker = FFTTrainingWorker()
+    worker.cpu_offload = False
+    worker.weight_sync_cfg.strategy = "full"
+    worker.model = torch.nn.Linear(4, 2, dtype=torch.bfloat16)
+    worker.trainable_params = list(worker.model.parameters())
+
+    def step() -> None:
+      for param in worker.trainable_params:
+        param.grad = torch.ones_like(param)
+      worker.optim_step({"learning_rate": 1e-3})
+
+    with patch.object(worker, "load_base_model"), patch.object(worker, "prepare_model_for_training"):
+      # Model A (plain AdamW)
+      worker.create_model("Qwen/Qwen3-0.6B", "model-a", FFTConfig(master_dtype=None))
+      step()
+      plain_opt = worker.optimizer
+      self.assertIs(type(plain_opt), torch.optim.AdamW)
+
+      # Same effective master_dtype preserves the existing optimizer and its state.
+      worker.create_model("Qwen/Qwen3-0.6B", "model-a2", FFTConfig(master_dtype=None))
+      self.assertIs(worker.optimizer, plain_opt)
+
+      # Switching to float32 invalidates the plain AdamW so optim_step builds MasterWeightAdamW.
+      worker.create_model("Qwen/Qwen3-0.6B", "model-b", FFTConfig(master_dtype="float32"))
+      self.assertIsNone(worker.optimizer)
+      step()
+      master_opt = worker.optimizer
+      self.assertIsInstance(master_opt, MasterWeightAdamW)
+
+      # Same effective master_dtype="float32" preserves MasterWeightAdamW.
+      worker.create_model("Qwen/Qwen3-0.6B", "model-b2", FFTConfig(master_dtype="float32"))
+      self.assertIs(worker.optimizer, master_opt)
+
+      # Switching back to None invalidates MasterWeightAdamW so optim_step builds plain AdamW.
+      worker.create_model("Qwen/Qwen3-0.6B", "model-c", FFTConfig(master_dtype=None))
+      self.assertIsNone(worker.optimizer)
+      step()
+      plain_opt_2 = worker.optimizer
+      self.assertIs(type(plain_opt_2), torch.optim.AdamW)
+
+    # Same rule for CreateModelFromState via TrainingRequestsProcessor.
+    processor = TrainingRequestsProcessor(InMemoryStore(), worker)
+    with patch.object(worker, "load_from_state", return_value={"base_model": "Qwen/Qwen3-0.6B", "model_id": "m"}):
+      asyncio.run(
+        processor.dispatch_operation(
+          commands.CreateModelFromState(
+            request_id="req-same",
+            model_id="model-c2",
+            state_path="/tmp/ckpt-same",
+            fine_tuning_type="full",
+            master_dtype=None,
+          )
+        )
+      )
+      self.assertIs(worker.optimizer, plain_opt_2)
+
+      asyncio.run(
+        processor.dispatch_operation(
+          commands.CreateModelFromState(
+            request_id="req-fp32",
+            model_id="model-d",
+            state_path="/tmp/ckpt-fp32",
+            fine_tuning_type="full",
+            master_dtype="float32",
+          )
+        )
+      )
+      self.assertIsNone(worker.optimizer)
+      step()
+      master_opt_2 = worker.optimizer
+      self.assertIsInstance(master_opt_2, MasterWeightAdamW)
+
+      asyncio.run(
+        processor.dispatch_operation(
+          commands.CreateModelFromState(
+            request_id="req-fp32-same",
+            model_id="model-d2",
+            state_path="/tmp/ckpt-fp32-same",
+            fine_tuning_type="full",
+            master_dtype="float32",
+          )
+        )
+      )
+      self.assertIs(worker.optimizer, master_opt_2)
+
+      asyncio.run(
+        processor.dispatch_operation(
+          commands.CreateModelFromState(
+            request_id="req-reset",
+            model_id="model-e",
+            state_path="/tmp/ckpt-reset",
+            fine_tuning_type="full",
+            master_dtype=None,
+          )
+        )
+      )
+      self.assertIsNone(worker.optimizer)
+      step()
+      self.assertIs(type(worker.optimizer), torch.optim.AdamW)
+
   def test_local_worker_manager_strips_ambient_master_dtype_when_unset(self) -> None:
     from server.worker_manager import LocalWorkerManager
 
