@@ -720,6 +720,10 @@ async def launch_worker_and_enqueue(command: Command, start_sampler: bool = Fals
     try:
       await ensure_sampler_launched(command.model_id)
     except HTTPException as exc:
+      try:
+        await asyncio.to_thread(worker_manager.release, command.model_id)
+      except Exception:
+        traceback.print_exc()
       await store.set_result(request_id, {"type": "RequestFailedResponse", "error_message": str(exc.detail)})
       return request_id
   return await enqueue(command)

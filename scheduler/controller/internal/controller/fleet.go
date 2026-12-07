@@ -38,6 +38,10 @@ const (
 	NodeLabelEnabled = "openrl.io/enabled"
 	NodeLabelTrainer = "openrl.io/trainer"
 	NodeLabelSampler = "openrl.io/sampler"
+	// NodeLabelKueue marks a dedicated Kueue-managed node pool (paired with a
+	// Kueue ResourceFlavor). Non-queued workloads (such as shared 1-GPU FFT)
+	// exclude these nodes so unmanaged pods never steal GPUs behind Kueue.
+	NodeLabelKueue = "openrl.io/kueue"
 )
 
 var nodeRoleLabel = map[openrlv1alpha1.WorkerRole]string{
@@ -71,7 +75,7 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 	if err := r.List(ctx, &pods); err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
-	for node, reserved := range foreignHostBytes(pods.Items, r.Namespace) {
+	for node, reserved := range foreignHostBytes(pods.Items, r.Namespace, fleet.Nodes) {
 		if pool, ok := fleet.Nodes[node]; ok {
 			pool.HostReservedBytes = reserved
 		}
@@ -178,6 +182,7 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 				pool.Roles[string(role)] = true
 			}
 		}
+		pool.KueueManaged = node.Labels[NodeLabelKueue] == "true"
 		pool.HostMemoryBytes = node.Status.Allocatable.Memory().Value()
 		if pool.HostMemoryBytes == 0 {
 			logger.Info("node reports no allocatable memory; parked-worker capacity cannot be checked here",
@@ -196,23 +201,44 @@ func productOf(device *resourcev1.Device) string {
 	return ""
 }
 
-// foreignHostBytes sums, per node, the memory requests of pods this
-// controller did not place: anything outside the worker namespace, and
-// anything in it that is not one of our worker pods. GPU worker pods are
-// already on the ledger as seats, and TPU worker pods hold a whole node until
-// they exit (so their memory must not disqualify the node shape from queueing).
-// Finished pods hold nothing. The request follows kube-scheduler's arithmetic:
-// the larger of the containers' sum and any single init container, plus the
-// pod overhead.
-func foreignHostBytes(pods []corev1.Pod, namespace string) map[string]int64 {
+// fleetForWorkload partitions the fleet strictly on openrl.io/kueue=true:
+// queued workloads plan only against Kueue-labeled nodes, and non-queued
+// workloads (including shared 1-GPU FFT) plan only against nodes without that
+// label. Keeping all live claims visible lets repair/reporting handle an
+// existing worker on a newly-relabeled node; placement only selects claims
+// whose node is in filtered.Nodes.
+func fleetForWorkload(fleet *placement.Fleet, queued bool) *placement.Fleet {
+	filtered := &placement.Fleet{Nodes: map[string]*placement.Node{}, Claims: fleet.Claims}
+	for name, n := range fleet.Nodes {
+		if n.KueueManaged == queued {
+			filtered.Nodes[name] = n
+		}
+	}
+	return filtered
+}
+
+// foreignHostBytes sums, per node, the memory requests of pods not tracked on
+// a ClaimLedger: anything outside the worker namespace, and anything in it
+// without a claim label (including exclusive GPU pods backed by
+// ResourceClaimTemplates). Managed worker pods on TPU nodes are skipped
+// because each TPU worker holds a whole node until it exits, so its memory
+// must not disqualify the node shape from queueing. Finished pods hold
+// nothing. The request follows kube-scheduler's arithmetic: the larger of the
+// containers' sum and any single init container, plus the pod overhead.
+func foreignHostBytes(pods []corev1.Pod, namespace string, nodes map[string]*placement.Node) map[string]int64 {
 	reserved := map[string]int64{}
 	for i := range pods {
 		pod := &pods[i]
 		if pod.Spec.NodeName == "" || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if pod.Namespace == namespace && (pod.Labels[LabelClaim] != "" || pod.Labels[LabelWorker] != "") {
-			continue
+		if pod.Namespace == namespace {
+			if pod.Labels[LabelClaim] != "" {
+				continue
+			}
+			if pod.Labels[LabelWorker] != "" && nodes[pod.Spec.NodeName] != nil && nodes[pod.Spec.NodeName].Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
+				continue
+			}
 		}
 		reserved[pod.Spec.NodeName] += podHostRequestBytes(pod)
 	}

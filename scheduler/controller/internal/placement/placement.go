@@ -70,6 +70,11 @@ type Node struct {
 	// Selector is the node labels a pod must select to land on this pool's
 	// hardware shape. Set for pools placed without a claim.
 	Selector map[string]string
+	// KueueManaged marks nodes reserved for a Kueue ResourceFlavor
+	// (openrl.io/kueue=true). Non-queued workloads (including shared FFT)
+	// never place onto these nodes so unmanaged pods cannot cause quota
+	// split-brain with Kueue.
+	KueueManaged bool
 }
 
 // Accepts reports whether the operator allowed this role on this pool.
