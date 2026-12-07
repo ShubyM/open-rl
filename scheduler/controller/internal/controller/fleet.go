@@ -28,7 +28,8 @@ const (
 )
 
 // Node labels the operator sets to opt a pool in. Policy, not hardware: the
-// DRA driver's ResourceSlices report what the devices actually are.
+// DRA driver's ResourceSlices, or a TPU node's own labels and allocatable
+// chips, report what the devices actually are.
 //
 // Opting a node in means opting it in exclusively: the controller counts a
 // device as free unless one of its own claims holds it, so GPU workloads it
@@ -74,7 +75,7 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 	if err := r.List(ctx, &pods); err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
-	for node, reserved := range foreignHostBytes(pods.Items, r.Namespace) {
+	for node, reserved := range foreignHostBytes(pods.Items, r.Namespace, fleet.Nodes) {
 		if pool, ok := fleet.Nodes[node]; ok {
 			pool.HostReservedBytes = reserved
 		}
@@ -112,34 +113,43 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 	return fleet, nil
 }
 
-// poolsFrom merges what the driver publishes with what the operator allowed.
-// Devices accumulate across slices; where memory differs the smallest wins,
-// because the fit must hold for whichever devices DRA picks.
+// poolsFrom merges the hardware with what the operator allowed. GPU nodes are
+// the ones the DRA driver's slices describe; a node with TPU chips is read
+// from the node itself. GPU devices accumulate across slices; where memory
+// differs the smallest wins, because the fit must hold for whichever devices
+// DRA picks.
 func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.ResourceSlice, nodes []corev1.Node) map[string]*placement.Node {
 	logger := log.FromContext(ctx)
 
 	devices := map[string]*placement.Node{}
+	// Devices with no memory capacity are counted only on a node with no
+	// sized devices; they size nothing.
+	unsized := map[string]int{}
 	for _, i := range latestCompletePools(ctx, slices, r.DeviceDriver) {
 		spec := slices[i].Spec
 		name := *spec.NodeName
+		pool := devices[name]
 		for j := range spec.Devices {
 			device := spec.Devices[j]
+			if pool == nil {
+				pool = &placement.Node{Name: name, Type: string(openrlv1alpha1.AcceleratorTypeGPU), Product: productOf(&device)}
+				devices[name] = pool
+			}
 			capacity, ok := device.Capacity["memory"]
 			if !ok {
+				unsized[name]++
 				continue
 			}
 			memory := capacity.Value.Value()
-			pool, seen := devices[name]
-			if !seen {
-				product := ""
-				if attr, ok := device.Attributes["productName"]; ok && attr.StringValue != nil {
-					product = *attr.StringValue
-				}
-				devices[name] = &placement.Node{Name: name, DeviceCount: 1, DeviceMemoryBytes: memory, Product: product}
-				continue
+			if pool.DeviceCount == 0 || memory < pool.DeviceMemoryBytes {
+				pool.DeviceMemoryBytes = memory
 			}
 			pool.DeviceCount++
-			pool.DeviceMemoryBytes = min(pool.DeviceMemoryBytes, memory)
+		}
+	}
+	for name, count := range unsized {
+		if pool := devices[name]; pool.DeviceCount == 0 {
+			pool.DeviceCount = count
 		}
 	}
 
@@ -148,8 +158,11 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 		node := &nodes[i]
 		pool, ok := devices[node.Name]
 		if !ok {
-			logger.Info("node is enabled but no ResourceSlice from this driver describes it; skipping it for placement",
-				"node", node.Name, "driver", r.DeviceDriver)
+			pool = tpuPool(node, r.TPUMemory)
+		}
+		if pool == nil {
+			logger.Info("node is enabled but has no TPU chips and no ResourceSlice from the GPU driver; skipping it for placement",
+				"node", node.Name, "gpuDriver", r.DeviceDriver)
 			continue
 		}
 		// No role labels means both roles. A label set to "false" denies
@@ -180,6 +193,14 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 	return pools
 }
 
+// productOf is the device's product label for messages: NVIDIA's productName.
+func productOf(device *resourcev1.Device) string {
+	if attr, ok := device.Attributes["productName"]; ok && attr.StringValue != nil {
+		return *attr.StringValue
+	}
+	return ""
+}
+
 // fleetForWorkload partitions the fleet strictly on openrl.io/kueue=true:
 // queued workloads plan only against Kueue-labeled nodes, and non-queued
 // workloads (including shared 1-GPU FFT) plan only against nodes without that
@@ -196,21 +217,28 @@ func fleetForWorkload(fleet *placement.Fleet, queued bool) *placement.Fleet {
 	return filtered
 }
 
-// foreignHostBytes sums, per node, the memory requests of pods this
-// controller did not place: anything outside the worker namespace, and
-// anything in it not bound to one of our claims. Worker pods are already on
-// the ledger as seats. Finished pods hold nothing. The request follows
-// kube-scheduler's arithmetic: the larger of the containers' sum and any
-// single init container, plus the pod overhead.
-func foreignHostBytes(pods []corev1.Pod, namespace string) map[string]int64 {
+// foreignHostBytes sums, per node, the memory requests of pods not tracked on
+// a ClaimLedger: anything outside the worker namespace, and anything in it
+// without a claim label (including exclusive GPU pods backed by
+// ResourceClaimTemplates). Managed worker pods on TPU nodes are skipped
+// because each TPU worker holds a whole node until it exits, so its memory
+// must not disqualify the node shape from queueing. Finished pods hold
+// nothing. The request follows kube-scheduler's arithmetic: the larger of the
+// containers' sum and any single init container, plus the pod overhead.
+func foreignHostBytes(pods []corev1.Pod, namespace string, nodes map[string]*placement.Node) map[string]int64 {
 	reserved := map[string]int64{}
 	for i := range pods {
 		pod := &pods[i]
 		if pod.Spec.NodeName == "" || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if pod.Namespace == namespace && pod.Labels[LabelClaim] != "" {
-			continue
+		if pod.Namespace == namespace {
+			if pod.Labels[LabelClaim] != "" {
+				continue
+			}
+			if pod.Labels[LabelWorker] != "" && nodes[pod.Spec.NodeName] != nil && nodes[pod.Spec.NodeName].Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
+				continue
+			}
 		}
 		reserved[pod.Spec.NodeName] += podHostRequestBytes(pod)
 	}
@@ -351,6 +379,15 @@ func isHostnameKey(key string) bool {
 	return key == corev1.LabelHostname || key == "metadata.name"
 }
 
+// acceleratorType is the workload's type; unset reads as GPU, as the CRD
+// default does.
+func acceleratorType(worker *openrlv1alpha1.Workload) openrlv1alpha1.AcceleratorType {
+	if worker.Spec.Accelerator.Type == "" {
+		return openrlv1alpha1.AcceleratorTypeGPU
+	}
+	return worker.Spec.Accelerator.Type
+}
+
 // requestFrom is the placement Request an Workload spec is asking for.
 // Validation is the CRD schema's job.
 func requestFrom(worker *openrlv1alpha1.Workload) placement.Request {
@@ -358,6 +395,7 @@ func requestFrom(worker *openrlv1alpha1.Workload) placement.Request {
 	request := placement.Request{
 		Shareable: !spec.Exclusive,
 		Role:      string(spec.Role),
+		Type:      string(acceleratorType(worker)),
 		Memory:    spec.Accelerator.Memory.Value(),
 		// Raw: the spec calls the owner ID opaque, and sanitizing here would
 		// merge distinct owners ("A/B" and "a-b") into one fairness slot.

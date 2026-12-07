@@ -97,6 +97,22 @@ class PackedModel(torch.nn.Module):
     return loaded
 
 
+class FlippedModel(PackedModel):
+  """PackedModel as the TPU platform leaves it: marked as holding transposed weights."""
+
+  def __init__(self, extra_layers: int = 0):
+    super().__init__()
+    self._tpu_weight_flipped = True
+    self.flag_during_load = None
+    self.extra = torch.nn.ModuleList(torch.nn.Linear(2, 2) for _ in range(extra_layers))
+    for layer in self.extra:
+      layer._tpu_weight_flipped = True
+
+  def load_weights(self, weights):
+    self.flag_during_load = self._tpu_weight_flipped
+    return super().load_weights(weights)
+
+
 class WeightTransferEngineTest(unittest.TestCase):
   def make_engine(self, model):
     config = SimpleNamespace(parallel_config=SimpleNamespace(), model_config=SimpleNamespace())
@@ -178,3 +194,93 @@ class WeightTransferEngineTest(unittest.TestCase):
         start.assert_called_once_with(engine.model)
         finish.assert_called_once_with(engine.model, engine.model_config)
       self.assertTrue(torch.equal(engine.model.qkv[:4], torch.ones(4, 2)))
+
+  def reload_flipped(self, directory, transpose_again: bool) -> FlippedModel:
+    save_file({"q_proj.weight": torch.ones(4, 2)}, Path(directory) / "model.safetensors")
+    model = FlippedModel()
+
+    def finalize(model, model_config):
+      # The TPU platform's post-processing transposes the layer and sets the flag again.
+      model._tpu_weight_flipped = transpose_again
+
+    with (
+      patch("server.delta_weight_transfer_engine.initialize_layerwise_reload"),
+      patch("server.delta_weight_transfer_engine.finalize_layerwise_reload", side_effect=finalize),
+    ):
+      self.apply(self.make_engine(model), directory)
+    return model
+
+  def test_dense_reload_clears_the_tpu_flag_first(self):
+    with tempfile.TemporaryDirectory() as directory:
+      model = self.reload_flipped(directory, transpose_again=True)
+      self.assertFalse(model.flag_during_load)
+      self.assertTrue(model._tpu_weight_flipped)
+      self.assertTrue(torch.equal(model.qkv[:4], torch.ones(4, 2)))
+
+  def test_dense_reload_fails_when_a_tpu_layer_is_left_untransposed(self):
+    with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "1 of 1 TPU linear layers were not reloaded"):
+      self.reload_flipped(directory, transpose_again=False)
+
+  def test_sparse_deltas_are_refused_on_tpu_weights(self):
+    with tempfile.TemporaryDirectory() as directory:
+      model = FlippedModel()
+      write_delta(directory)
+      with self.assertRaisesRegex(ValueError, "weight_sync_strategy=full"):
+        self.apply(self.make_engine(model), directory)
+      self.assertEqual(torch.count_nonzero(model.qkv), 0)
+
+  def test_dense_reload_retry_still_verifies_layers_cleared_by_failed_attempt(self):
+    with tempfile.TemporaryDirectory() as directory:
+      save_file({"q_proj.weight": torch.ones(4, 2)}, Path(directory) / "model.safetensors")
+      model = FlippedModel(extra_layers=1)
+      engine = self.make_engine(model)
+
+      # First attempt fails after clearing flags: only the root layer gets re-flipped, extra[0] stays clear.
+      def partial_finalize(m, model_config):
+        m._tpu_weight_flipped = True
+
+      with (
+        patch("server.delta_weight_transfer_engine.initialize_layerwise_reload"),
+        patch("server.delta_weight_transfer_engine.finalize_layerwise_reload", side_effect=partial_finalize),
+      ):
+        with self.assertRaisesRegex(RuntimeError, "1 of 2 TPU linear layers were not reloaded"):
+          self.apply(engine, directory)
+        self.assertFalse(model.extra[0]._tpu_weight_flipped)
+        # Retry on the same replica: extra[0] is still unflipped, so the retry must still fail.
+        with self.assertRaisesRegex(RuntimeError, "1 of 2 TPU linear layers were not reloaded"):
+          self.apply(engine, directory)
+
+      # Once the retry re-flips all original TPU layers, it succeeds.
+      def full_finalize(m, model_config):
+        m._tpu_weight_flipped = True
+        m.extra[0]._tpu_weight_flipped = True
+
+      with (
+        patch("server.delta_weight_transfer_engine.initialize_layerwise_reload"),
+        patch("server.delta_weight_transfer_engine.finalize_layerwise_reload", side_effect=full_finalize),
+      ):
+        self.apply(engine, directory)
+      self.assertTrue(model._tpu_weight_flipped)
+      self.assertTrue(model.extra[0]._tpu_weight_flipped)
+
+  def test_sparse_deltas_stay_refused_after_failed_full_reload_clears_flags(self):
+    with tempfile.TemporaryDirectory() as full_dir, tempfile.TemporaryDirectory() as delta_dir:
+      save_file({"q_proj.weight": torch.ones(4, 2)}, Path(full_dir) / "model.safetensors")
+      write_delta(delta_dir)
+      model = FlippedModel()
+      model.fail_after_write = True
+      engine = self.make_engine(model)
+
+      with (
+        patch("server.delta_weight_transfer_engine.initialize_layerwise_reload"),
+        patch("server.delta_weight_transfer_engine.finalize_layerwise_reload"),
+        self.assertRaisesRegex(RuntimeError, "injected loader failure"),
+      ):
+        self.apply(engine, full_dir)
+      self.assertFalse(model._tpu_weight_flipped)
+
+      model.qkv.data.zero_()
+      model.fail_after_write = False
+      with self.assertRaisesRegex(ValueError, "weight_sync_strategy=full"):
+        self.apply(engine, delta_dir)
+      self.assertEqual(torch.count_nonzero(model.qkv), 0)
