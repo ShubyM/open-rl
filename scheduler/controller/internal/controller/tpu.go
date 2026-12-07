@@ -87,12 +87,18 @@ func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementS
 	}
 	shape := tpuShape(scope.request, scope.fleet)
 	if shape == nil {
-		detail := ""
-		if scope.request.HostRequestBytes > 0 && tpuHasDeviceFit(scope.request, scope.fleet) {
-			detail = fmt.Sprintf("needs %dGi host memory; no TPU node has enough available host memory",
+		var reason string
+		switch {
+		case scope.request.HostRequestBytes > 0 && tpuHasDeviceFit(scope.request, scope.fleet):
+			detail := fmt.Sprintf("needs %dGi host memory; no TPU node has enough available host memory",
 				placement.CeilGiB(scope.request.HostRequestBytes))
+			reason = placement.Explain(scope.request, scope.fleet, detail)
+		case scope.request.Devices > 0 && tpuHasWiderFit(scope.request, scope.fleet):
+			reason = fmt.Sprintf("NoCapacity: needs a %s node with exactly %d chips of %dGi",
+				scope.request.Type, scope.request.Devices, placement.CeilGiB(scope.request.Memory))
+		default:
+			reason = placement.Explain(scope.request, scope.fleet, "")
 		}
-		reason := placement.Explain(scope.request, scope.fleet, detail)
 		if r.expired(scope.worker) {
 			return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "Unsatisfiable", reason)
 		}
@@ -112,13 +118,24 @@ func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementS
 	})
 }
 
+// tpuDeviceFits reports whether the TPU node satisfies the request's role,
+// per-chip accelerator memory, and (for multi-chip workloads) exact chip count.
+// GKE's TPU device plugin grants whole nodes only, so a multi-chip workload
+// that drives an exact device group must land on a node with that many chips.
+func tpuDeviceFits(request placement.Request, node *placement.Node) bool {
+	if !node.Serves(request) || request.DevicesOn(node) == 0 {
+		return false
+	}
+	return request.Devices == 0 || node.DeviceCount == request.Devices
+}
+
 // tpuShape is the smallest TPU node that holds the request's accelerator and
 // host memory, standing for every node of its shape: least memory per chip,
 // then fewest chips. Nil when no node holds it.
 func tpuShape(request placement.Request, fleet *placement.Fleet) *placement.Node {
 	var best *placement.Node
 	for _, node := range fleet.Nodes {
-		if !node.Serves(request) || request.DevicesOn(node) == 0 || !tpuHostFits(request, node) {
+		if !tpuDeviceFits(request, node) || !tpuHostFits(request, node) {
 			continue
 		}
 		if best == nil || tpuShapeLess(node, best) {
@@ -135,9 +152,20 @@ func tpuHostFits(request placement.Request, node *placement.Node) bool {
 	return node.HostMemoryBytes <= 0 || node.HostReservedBytes+request.HostRequestBytes <= node.HostMemoryBytes
 }
 
-// tpuHasDeviceFit reports whether any TPU node satisfies the request's role
-// and accelerator memory, regardless of host memory.
+// tpuHasDeviceFit reports whether any TPU node satisfies the request's role,
+// chip count, and accelerator memory, regardless of host memory.
 func tpuHasDeviceFit(request placement.Request, fleet *placement.Fleet) bool {
+	for _, node := range fleet.Nodes {
+		if tpuDeviceFits(request, node) {
+			return true
+		}
+	}
+	return false
+}
+
+// tpuHasWiderFit reports whether any TPU node has enough chips and per-chip
+// memory for the request, even though its chip count does not match exactly.
+func tpuHasWiderFit(request placement.Request, fleet *placement.Fleet) bool {
 	for _, node := range fleet.Nodes {
 		if node.Serves(request) && request.DevicesOn(node) > 0 {
 			return true
