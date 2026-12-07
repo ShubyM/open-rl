@@ -824,6 +824,32 @@ class TrainerBackendTest(ApiServerTest):
       exclusive = self.post("create_model", {"base_model": "m", "user_metadata": {**fft, "openrl.exclusive": "true"}})
     self.assertEqual(self.metadata(exclusive.json()["request_id"])["sampler_replicas"], 4)
 
+  def test_torchtitan_backend_accepts_multi_chip_tpu_fft_and_forces_full_weight_sync(self) -> None:
+    base = {
+      "openrl.fine_tuning_type": "full",
+      "openrl.exclusive": "true",
+      "openrl.trainer_backend": "torchtitan",
+      "openrl.trainer_accel_prefs": "tpu",
+      "openrl.trainer_device_count": "4",
+    }
+    with patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}):
+      ok = self.post("create_model", {"base_model": "Qwen/Qwen3-8B", "user_metadata": base})
+      self.assertEqual(ok.status_code, 200, ok.text)
+      meta = self.metadata(ok.json()["request_id"])
+      self.assertEqual(meta["trainer_backend"], "torchtitan")
+      self.assertEqual(meta["trainer_device_count"], 4)
+      self.assertEqual(meta["weight_sync_config"]["strategy"], "full")
+
+      # LoRA is refused.
+      lora = self.post("create_model", {"base_model": "Qwen/Qwen3-8B", "user_metadata": {**base, "openrl.fine_tuning_type": "lora"}})
+      self.assertEqual(lora.status_code, 400)
+      self.assertIn("full fine-tuning only", lora.json()["error"])
+
+      # Context parallelism is refused on torchtitan.
+      cp = self.post("create_model", {"base_model": "Qwen/Qwen3-8B", "user_metadata": {**base, "openrl.trainer_cp": "2"}})
+      self.assertEqual(cp.status_code, 400)
+      self.assertIn("openrl.trainer_cp above 1", cp.json()["error"])
+
 
 if __name__ == "__main__":
   unittest.main()

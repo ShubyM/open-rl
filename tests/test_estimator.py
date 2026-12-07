@@ -107,6 +107,21 @@ class FootprintTest(unittest.TestCase):
     with patch.dict(sys.modules, {"huggingface_hub": None}):
       self.assertIsNotNone(footprint("Qwen/Qwen3-8B", "lora", "trainer"))
 
+  def test_sharded_trainer_splits_device_and_uses_sharded_host_memory(self) -> None:
+    single = footprint("Qwen/Qwen3-8B", "full", "trainer", accelerator="tpu")
+    sharded = footprint("Qwen/Qwen3-8B", "full", "trainer", accelerator="tpu", devices=4, shards=4)
+    # 8B FFT sharded over 4 chips fits a 32Gi v6e chip (~20Gi per chip).
+    self.assertLess(sharded.accelerator_bytes, 24 * GIB)
+    self.assertGreater(single.accelerator_bytes, 32 * GIB)
+    # Sharded host memory does not multiply the 14 B/param CPU-offload figure by 4 ranks.
+    self.assertLess(sharded.host_request_bytes, 160 * GIB)
+    self.assertLess(sharded.host_request_bytes, single.host_request_bytes * 4)
+    # 14B and 32B dense Qwen3 models are explicitly sized.
+    fp14 = footprint("Qwen/Qwen3-14B", "full", "trainer", accelerator="tpu", devices=4, shards=4)
+    fp32 = footprint("Qwen/Qwen3-32B", "full", "trainer", accelerator="tpu", devices=8, shards=8)
+    self.assertGreater(fp14.accelerator_bytes, sharded.accelerator_bytes)
+    self.assertGreater(fp32.host_request_bytes, fp14.host_request_bytes)
+
 
 if __name__ == "__main__":
   unittest.main()

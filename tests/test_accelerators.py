@@ -52,6 +52,12 @@ class CheckSupportedTest(unittest.TestCase):
   def test_a_tpu_trainer_takes_a_job_image(self) -> None:
     check_supported("lora", "ghcr.io/org/trainer:1", "tpu", "tpu", False)
 
+  def test_torchtitan_requires_multi_chip_tpu_trainer(self) -> None:
+    check_supported("full", "torchtitan", "tpu", "tpu", True, trainer_device_count=4)
+    for trainer, devices in (("gpu", 4), ("tpu", 1)):
+      with self.subTest(trainer=trainer, devices=devices), self.assertRaisesRegex(ValueError, "trainer_backend=torchtitan"):
+        check_supported("full", "torchtitan", trainer, "tpu", True, trainer_device_count=devices)
+
 
 class PodSpecTest(unittest.TestCase):
   def test_gpu_workers_keep_todays_pod(self) -> None:

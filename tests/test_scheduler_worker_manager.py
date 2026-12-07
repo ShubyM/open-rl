@@ -591,6 +591,52 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertEqual({e["name"]: e.get("value") for e in container["env"]}["OPEN_RL_DEVICE"], "tpu")
     self.assertEqual(template_spec["tolerations"][0]["key"], "google.com/tpu")
 
+  def test_a_torchtitan_trainer_is_sharded_and_launched_via_tpu_launch(self) -> None:
+    meta = {
+      "base_model": "Qwen/Qwen3-8B",
+      "fine_tuning_type": "full",
+      "exclusive": True,
+      "trainer_backend": "torchtitan",
+      "trainer_accel_prefs": "tpu",
+      "sampler_accel_prefs": "tpu",
+      "trainer_device_count": 4,
+    }
+    s = self.store_with("job-tt", meta)
+    with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, {"OPEN_RL_TORCHTITAN_IMAGE": "tt:1"}):
+      self.manager.ensure("job-tt", "trainer")
+
+    (trainer,) = self.api.created
+    sharded = footprint("Qwen/Qwen3-8B", "full", "trainer", accelerator="tpu", devices=4, shards=4)
+    self.assertEqual(trainer["spec"]["accelerator"], {"type": "TPU", "mode": "MultiDevice", "devices": 4, "memory": sharded.accelerator})
+    pod = trainer["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    self.assertEqual(container["image"], "tt:1")
+    self.assertEqual(container["command"], ["uv", "run", "python", "-u", "-m", "training.tpu_launch"])
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    self.assertEqual(env["OPEN_RL_TRAINER_BACKEND"], "torchtitan")
+    self.assertEqual(env["OPEN_RL_TRAINER_DEVICE_COUNT"], "4")
+    self.assertEqual(env["OPEN_RL_CONTROL_BACKEND"], "cpu:gloo,tpu:tpu_dist")
+    self.assertEqual(env["OPEN_RL_ACCELERATOR_MEMORY"], str(sharded.accelerator_bytes))
+    self.assertEqual(container["resources"], sharded.resources)
+    # TPU pod_spec already provides /dev/shm; must not duplicate dshm.
+    self.assertEqual([m["mountPath"] for m in container["volumeMounts"]].count("/dev/shm"), 1)
+    self.assertEqual([v["name"] for v in pod["volumes"]].count("dshm"), 1)
+
+  def test_a_torchtitan_trainer_fails_when_image_env_is_unset(self) -> None:
+    meta = {
+      "base_model": "Qwen/Qwen3-8B",
+      "fine_tuning_type": "full",
+      "exclusive": True,
+      "trainer_backend": "torchtitan",
+      "trainer_accel_prefs": "tpu",
+      "trainer_device_count": 4,
+    }
+    s = self.store_with("job-tt-noimg", meta)
+    with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, {}, clear=False):
+      os.environ.pop("OPEN_RL_TORCHTITAN_IMAGE", None)
+      with self.assertRaisesRegex(RuntimeError, "OPEN_RL_TORCHTITAN_IMAGE"):
+        self.manager.ensure("job-tt-noimg", "trainer")
+
   def test_release_owner_deletes_a_shared_lora_pair_and_nothing_else(self) -> None:
     s = self.store_with("adapter", {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "lora"})
     s.kv_store["open_rl:model_meta:other"] = json.dumps({"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora"})

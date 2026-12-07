@@ -19,6 +19,8 @@ MODEL_TO_PARAM_COUNT: dict[str, int] = {
   "qwen3-4b": 4_020_000_000,
   "qwen2.5-7b": 7_620_000_000,
   "qwen3-8b": 8_190_000_000,
+  "qwen3-14b": 14_800_000_000,
+  "qwen3-32b": 32_800_000_000,
   "qwen3.5-9b": 9_000_000_000,
   "qwen3.5-27b": 27_000_000_000,
   "gemma-3-1b": 1_000_000_000,
@@ -37,6 +39,8 @@ MODEL_TO_KV_BYTES_PER_TOKEN: dict[str, int] = {
   "qwen3-4b": 147_456,  # 36 layers, 8 kv heads, head dim 128
   "qwen2.5-7b": 57_344,  # 28 layers, 4 kv heads, head dim 128
   "qwen3-8b": 147_456,  # 36 layers, 8 kv heads, head dim 128
+  "qwen3-14b": 163_840,  # 40 layers, 8 kv heads, head dim 128
+  "qwen3-32b": 262_144,  # 64 layers, 8 kv heads, head dim 128
   "qwen3.5-9b": 32_768,  # 8 of 32 layers are full attention, 4 kv heads, head dim 256
   "qwen3.5-27b": 65_536,  # 16 of 64 layers are full attention, 4 kv heads, head dim 256
   "gemma-3-1b": 4_096,  # 4 of 26 layers are global, 1 kv head, head dim 256
@@ -84,6 +88,11 @@ SAMPLER_KV_TOKENS = 8 * 8192  # eight max-length requests in flight
 # plus process overhead. Measured: 0.5B trainer 28Gi, sampler 20Gi; 8B FFT
 # sampler 39Gi steady; 7B FFT trainer OOM-killed at 110Gi.
 HOST_BYTES_PER_PARAM = {("full", "trainer"): 14, ("lora", "trainer"): 2, ("full", "sampler"): 2, ("lora", "sampler"): 2}
+# Sharded exclusive trainer (torchtitan on TPU): weights load shard-by-shard
+# directly onto chips with no CPU optimizer offload. Peak host parameter memory
+# is one full bf16 gather plus serialization copy on rank 0 during save_state
+# (4 B/param total across the pod, not per rank).
+SHARDED_TRAINER_HOST_BYTES_PER_PARAM = 4
 # TPU entries: largest measured overhead plus headroom. The trainer figure
 # is its working set on v6e; the sampler figure covers cold torch.compile
 # anonymous RSS on v7x (measured 9.9 GiB anon / 18.6 GiB working set on
@@ -123,7 +132,23 @@ def sampler_device_bytes(params: int, kv_bytes_per_token: int, kind: str) -> int
   return device + kv_bytes_per_token * SAMPLER_KV_TOKENS
 
 
-def footprint(base_model: str, fine_tuning_type: str, role: str, accelerator: Accelerator = "gpu") -> Footprint:
+def footprint(
+  base_model: str,
+  fine_tuning_type: str,
+  role: str,
+  accelerator: Accelerator = "gpu",
+  *,
+  devices: int = 1,
+  shards: int = 1,
+) -> Footprint:
+  """Device bytes are per device; host bytes are for the whole pod (`devices` processes).
+
+  A trainer sharded over `shards` devices holds that fraction of its weights,
+  gradients and optimizer state on each chip (plus the full activation reserve),
+  and loads shards directly without replicating a full CPU-offloaded copy per
+  rank (holding one gathered bf16 copy + serialization buffer on rank 0 during
+  checkpoint saves, plus per-rank process overhead).
+  """
   # TPU shares the device formula; the figure only places the worker on a chip.
   model = normalize_model_id(base_model)
   if model not in MODEL_TO_PARAM_COUNT:
@@ -132,8 +157,11 @@ def footprint(base_model: str, fine_tuning_type: str, role: str, accelerator: Ac
   params = MODEL_TO_PARAM_COUNT[model]
   kind = "lora" if fine_tuning_type == "lora" else "full"
   if role == "trainer":
-    device = params * TRAINER_DEVICE_BYTES_PER_PARAM[kind] + TRAINER_DEVICE_RESERVE_BYTES
+    device = params * TRAINER_DEVICE_BYTES_PER_PARAM[kind] // shards + TRAINER_DEVICE_RESERVE_BYTES
   else:
-    device = sampler_device_bytes(params, MODEL_TO_KV_BYTES_PER_TOKEN[model], kind)
-  host = params * HOST_BYTES_PER_PARAM[(kind, role)] + HOST_OVERHEAD_BYTES[(accelerator, role)]
+    device = sampler_device_bytes(params, MODEL_TO_KV_BYTES_PER_TOKEN[model], kind) // shards
+  if role == "trainer" and shards > 1:
+    host = params * SHARDED_TRAINER_HOST_BYTES_PER_PARAM + HOST_OVERHEAD_BYTES[(accelerator, role)] * devices
+  else:
+    host = (params * HOST_BYTES_PER_PARAM[(kind, role)] + HOST_OVERHEAD_BYTES[(accelerator, role)]) * devices
   return Footprint(device, host, int(host * HOST_LIMIT_FACTOR))
