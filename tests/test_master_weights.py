@@ -314,12 +314,69 @@ class WorkerEnvAndSizingTest(unittest.TestCase):
   def test_standing_worker_create_model_applies_fft_config_master_dtype(self) -> None:
     from training.types import FFTConfig
 
-    worker = FFTTrainingWorker.__new__(FFTTrainingWorker)
-    worker.master_dtype_name = "bfloat16"
-    worker.cpu_offload = True
+    with patch.dict(os.environ, {"OPEN_RL_MASTER_DTYPE": "bfloat16"}):
+      worker = FFTTrainingWorker()
     with patch.object(worker, "load_base_model"), patch.object(worker, "prepare_model_for_training"):
       worker.create_model("Qwen/Qwen3-0.6B", "m1", FFTConfig(master_dtype="float32"))
-    self.assertEqual(worker.master_dtype_name, "float32")
+      self.assertEqual(worker.master_dtype_name, "float32")
+      # A subsequent model with master_dtype=None must reset to the worker's env default rather than leaking float32.
+      worker.create_model("Qwen/Qwen3-0.6B", "m2", FFTConfig(master_dtype=None))
+      self.assertEqual(worker.master_dtype_name, "bfloat16")
+      worker.create_model("Qwen/Qwen3-0.6B", "m3", None)
+      self.assertEqual(worker.master_dtype_name, "bfloat16")
+
+  def test_standing_worker_does_not_leak_master_dtype_across_models(self) -> None:
+    import asyncio
+
+    from server.training_requests_processor import TrainingRequestsProcessor
+    from training import commands
+    from training.types import FFTConfig
+
+    with patch.dict(os.environ, {}, clear=False):
+      os.environ.pop("OPEN_RL_MASTER_DTYPE", None)
+      worker = FFTTrainingWorker()
+    worker.trainable_params = [torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))]
+
+    # create_model: model A (float32) -> model B (None) resets to None and uses plain AdamW.
+    with patch.object(worker, "load_base_model"), patch.object(worker, "prepare_model_for_training"):
+      worker.create_model("Qwen/Qwen3-0.6B", "model-a", FFTConfig(master_dtype="float32"))
+      self.assertEqual(worker.master_dtype_name, "float32")
+      self.assertIsInstance(worker.new_optimizer(lr=1e-4), MasterWeightAdamW)
+
+      worker.create_model("Qwen/Qwen3-0.6B", "model-b", FFTConfig(master_dtype=None))
+      self.assertIsNone(worker.master_dtype_name)
+      self.assertIs(type(worker.new_optimizer(lr=1e-4)), torch.optim.AdamW)
+
+    # CreateModelFromState: model A (float32) -> model B (None) resets to None on the same standing worker.
+    processor = TrainingRequestsProcessor(InMemoryStore(), worker)
+    with patch.object(worker, "load_from_state", return_value={"base_model": "Qwen/Qwen3-0.6B", "model_id": "m"}):
+      asyncio.run(
+        processor.dispatch_operation(
+          commands.CreateModelFromState(
+            request_id="req-a",
+            model_id="model-a",
+            state_path="/tmp/ckpt-a",
+            fine_tuning_type="full",
+            master_dtype="float32",
+          )
+        )
+      )
+      self.assertEqual(worker.master_dtype_name, "float32")
+      self.assertIsInstance(worker.new_optimizer(lr=1e-4), MasterWeightAdamW)
+
+      asyncio.run(
+        processor.dispatch_operation(
+          commands.CreateModelFromState(
+            request_id="req-b",
+            model_id="model-b",
+            state_path="/tmp/ckpt-b",
+            fine_tuning_type="full",
+            master_dtype=None,
+          )
+        )
+      )
+      self.assertIsNone(worker.master_dtype_name)
+      self.assertIs(type(worker.new_optimizer(lr=1e-4)), torch.optim.AdamW)
 
   def test_local_worker_manager_strips_ambient_master_dtype_when_unset(self) -> None:
     from server.worker_manager import LocalWorkerManager

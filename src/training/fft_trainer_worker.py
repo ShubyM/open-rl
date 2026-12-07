@@ -51,7 +51,8 @@ class FFTTrainingWorker(BaseTrainerWorker):
     self.base_model_name: str | None = None
     self.trainable_params: list[torch.nn.Parameter] = []
     self.optimizer: torch.optim.Optimizer | None = None
-    self.master_dtype_name: str | None = master_dtype_from_env()
+    self._default_master_dtype_name: str | None = master_dtype_from_env()
+    self.master_dtype_name: str | None = self._default_master_dtype_name
     self.cpu_offload: bool = True
     self.weight_sync_cfg: WeightSyncConfig = WeightSyncConfig.from_env()
     self._is_offloaded: bool = False
@@ -122,12 +123,13 @@ class FFTTrainingWorker(BaseTrainerWorker):
 
   def create_model(self, base_model_name: str, model_id: str | None = None, config: FFTConfig | None = None) -> None:
     """Load the per-job model if needed, then prepare it for full fine-tuning."""
+    explicit_master_dtype: str | None = None
     if config is not None:
       self.cpu_offload = config.cpu_offload
       if hasattr(config, "weight_sync_strategy") and config.weight_sync_strategy:
         self.set_weight_sync_strategy(config.weight_sync_strategy)
-      if config.master_dtype is not None:
-        self.master_dtype_name = config.master_dtype
+      explicit_master_dtype = config.master_dtype
+    self.master_dtype_name = explicit_master_dtype if explicit_master_dtype is not None else self._default_master_dtype_name
     self.load_base_model(base_model_name)
     if config is not None and config.seed is not None:
       torch.manual_seed(config.seed)
