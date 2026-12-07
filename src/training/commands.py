@@ -44,6 +44,7 @@ class CreateModelFromState(Command):
   state_path: str
   restore_optimizer: bool = False
   fine_tuning_type: FineTuningType = "lora"
+  full_config: FFTConfig | None = None
 
 
 class ForwardBackward(Command):
@@ -79,6 +80,7 @@ class LoadWeights(Command):
   op: Literal["load_weights"] = "load_weights"
   state_path: str
   restore_optimizer: bool = False
+  full_config: FFTConfig | None = None
 
 
 class SaveWeightsForSampler(Command):
@@ -133,6 +135,8 @@ def parse_command(raw: dict[str, Any]) -> TrainingCommand:
 def wire(command: Command) -> dict[str, Any]:
   raw = command.model_dump(mode="json")
   envelope = {key: raw.pop(key) for key in ("op", "request_id", "model_id", "trace_context")}
+  if isinstance(command, (CreateModelFromState, LoadWeights)) and raw.get("full_config") is None:
+    raw.pop("full_config", None)
   if isinstance(command, ForwardBackward):
     # Older workers flatten Tinker chunks themselves.
     for datum in raw["data"]:

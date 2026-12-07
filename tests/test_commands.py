@@ -68,6 +68,21 @@ class CommandWireFormatTest(unittest.TestCase):
     self.assertEqual(set(raw), {"op", "request_id", "model_id", "trace_context", "payload"})
     self.assertEqual(commands.parse_command(raw).enqueued_at, 1700000000.5)
 
+  def test_restore_commands_carry_full_config_only_when_set(self) -> None:
+    plain_create = commands.CreateModelFromState(request_id="r", model_id="m", state_path="/ckpt")
+    plain_load = commands.LoadWeights(request_id="r", model_id="m", state_path="/ckpt")
+    self.assertNotIn("full_config", commands.wire(plain_create)["payload"])
+    self.assertNotIn("full_config", commands.wire(plain_load)["payload"])
+
+    cfg = {"cpu_offload": False, "weight_sync_strategy": "full"}
+    for command in (
+      commands.CreateModelFromState(request_id="r", model_id="m", state_path="/ckpt", fine_tuning_type="full", full_config=cfg),
+      commands.LoadWeights(request_id="r", model_id="m", state_path="/ckpt", full_config=cfg),
+    ):
+      raw = commands.wire(command)
+      self.assertEqual(raw["payload"]["full_config"], {"seed": None, "cpu_offload": False, "weight_sync_strategy": "full"})
+      self.assertEqual(commands.parse_command(raw), command)
+
   def test_ambiguous_envelope_is_rejected(self) -> None:
     with self.assertRaises(ValueError):
       commands.parse_command({"request_id": "r", "model_id": "m", "op": "optim_step", "payload": {"model_id": "other"}})

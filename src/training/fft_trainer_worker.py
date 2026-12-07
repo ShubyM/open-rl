@@ -315,7 +315,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
     self.sampler_saves.append(local_path)
     return local_path
 
-  def load_from_state(self, model_id: str, state_path: str, restore_optimizer: bool = False) -> dict[str, Any]:
+  def load_from_state(self, model_id: str, state_path: str, restore_optimizer: bool = False, config: FFTConfig | None = None) -> dict[str, Any]:
     metadata_path = os.path.join(state_path, "metadata.json")
     if not os.path.exists(metadata_path):
       raise FileNotFoundError(f"No metadata.json found at {state_path}")
@@ -327,10 +327,17 @@ class FFTTrainingWorker(BaseTrainerWorker):
     if not base_model:
       raise ValueError(f"metadata.json at {state_path} missing base_model")
 
+    if config is not None:
+      self.cpu_offload = config.cpu_offload
+      if config.weight_sync_strategy:
+        self.set_weight_sync_strategy(config.weight_sync_strategy)
+
     self.base_model_name = base_model
     self.tokenizer = AutoTokenizer.from_pretrained(state_path)
     prefetch(state_path)
     self.model = self._load_causal_lm(state_path)
+    if config is not None and config.seed is not None:
+      torch.manual_seed(config.seed)
     self.prepare_model_for_training()
     # No sampler save holds the loaded weights.
     self.sampler_saves, self.delta_from = [], []

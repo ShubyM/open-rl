@@ -373,7 +373,8 @@ class TrainingRequestsProcessor:
           result["rank"] = command.lora_config.rank
         return result
       case commands.CreateModelFromState():
-        result = await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer)
+        kwargs = {"config": command.full_config} if command.full_config is not None else {}
+        result = await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer, **kwargs)
         return {
           "base_model": result.get("base_model"),
           "model_id": result.get("model_id", command.model_id),
@@ -411,7 +412,8 @@ class TrainingRequestsProcessor:
         result = await asyncio.to_thread(self.worker.save_state, command.model_id, command.state_path, command.include_optimizer, command.kind)
         return {"path": result.get("path", command.state_path), "type": "state_saved", **self.save_metrics()}
       case commands.LoadWeights():
-        await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer)
+        kwargs = {"config": command.full_config} if command.full_config is not None else {}
+        await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer, **kwargs)
         return {"path": command.state_path, "model_id": command.model_id, "type": "weights_loaded"}
       case commands.SaveWeightsForSampler():
         ref = command.path or command.sampling_session_id
