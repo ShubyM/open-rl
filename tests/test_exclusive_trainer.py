@@ -129,6 +129,39 @@ class ExclusiveTrainerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.weight_sync_cfg.strategy, "full")
         self.assertTrue(os.listdir(save_dir))
 
+  def test_failed_restore_preserves_existing_worker_state(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      ckpt_dir = os.path.join(tmp, "ckpt")
+      os.makedirs(ckpt_dir)
+      with open(os.path.join(ckpt_dir, "metadata.json"), "w") as f:
+        f.write('{"base_model": "other-model"}')
+
+      worker = tiny_worker()
+      worker.cpu_offload = True
+      worker.set_weight_sync_strategy("delta")
+      original_model = worker.model
+      original_tokenizer = object()
+      worker.tokenizer = original_tokenizer
+
+      with (
+        patch("training.fft_trainer_worker.AutoTokenizer.from_pretrained", return_value=object()),
+        patch.object(worker, "_load_causal_lm", side_effect=RuntimeError("corrupt checkpoint")),
+        self.assertRaisesRegex(RuntimeError, "corrupt checkpoint"),
+      ):
+        worker.load_from_state("run-b", ckpt_dir, config=FFTConfig(cpu_offload=False, weight_sync_strategy="full"))
+
+      self.assertTrue(worker.cpu_offload)
+      self.assertEqual(worker.weight_sync_cfg.strategy, "delta")
+      self.assertEqual(worker.base_model_name, "tiny")
+      self.assertIs(worker.tokenizer, original_tokenizer)
+      self.assertIs(worker.model, original_model)
+
+      with self.assertRaisesRegex(ValueError, "Invalid weight_sync_strategy"):
+        worker.load_from_state("run-b", ckpt_dir, config=FFTConfig(cpu_offload=False, weight_sync_strategy="bogus"))
+
+      self.assertTrue(worker.cpu_offload)
+      self.assertEqual(worker.weight_sync_cfg.strategy, "delta")
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -327,15 +327,20 @@ class FFTTrainingWorker(BaseTrainerWorker):
     if not base_model:
       raise ValueError(f"metadata.json at {state_path} missing base_model")
 
+    if config is not None and config.weight_sync_strategy and config.weight_sync_strategy not in ("full", "delta"):
+      raise ValueError(f"Invalid weight_sync_strategy '{config.weight_sync_strategy}'. Must be 'full' or 'delta'.")
+
+    tokenizer = AutoTokenizer.from_pretrained(state_path)
+    prefetch(state_path)
+    model = self._load_causal_lm(state_path)
+
     if config is not None:
       self.cpu_offload = config.cpu_offload
       if config.weight_sync_strategy:
         self.set_weight_sync_strategy(config.weight_sync_strategy)
-
     self.base_model_name = base_model
-    self.tokenizer = AutoTokenizer.from_pretrained(state_path)
-    prefetch(state_path)
-    self.model = self._load_causal_lm(state_path)
+    self.tokenizer = tokenizer
+    self.model = model
     if config is not None and config.seed is not None:
       torch.manual_seed(config.seed)
     self.prepare_model_for_training()
