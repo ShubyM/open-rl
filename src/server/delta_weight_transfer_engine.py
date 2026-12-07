@@ -14,7 +14,7 @@ from vllm.model_executor.model_loader.reload import finalize_layerwise_reload, i
 from vllm.model_executor.model_loader.weight_utils import safetensors_weights_iterator
 
 from server.model_metadata import SPARSE_DELTA_VERSION
-from server.tpu_weights import check_flipped_again, clear_flipped, flipped_modules, remember_flipped
+from server.tpu_weights import check_flipped_again, check_fp8_requantized, clear_flipped, flipped_modules, fp8_modules, remember_flipped
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,7 @@ class DeltaSnapshotWeightTransferEngine(WeightTransferEngine):
   def __init__(self, *args, **kwargs) -> None:
     super().__init__(*args, **kwargs)
     self._tpu_flipped_modules: list[torch.nn.Module] = flipped_modules(self.model)
+    self._tpu_fp8_modules: list[torch.nn.Module] = fp8_modules(self.model)
 
   def init_transfer_engine(self, init_info: WeightTransferInitInfo) -> None:
     pass
@@ -123,6 +124,7 @@ class DeltaSnapshotWeightTransferEngine(WeightTransferEngine):
       self.model.load_weights(safetensors_weights_iterator(files, use_tqdm_on_load=False))
       finalize_layerwise_reload(self.model, self.model_config)
       check_flipped_again(flipped, str(path))
+      check_fp8_requantized(self._tpu_fp8_modules, str(path))
       logger.info("Loaded full checkpoint from %s", path)
 
 

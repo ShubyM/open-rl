@@ -46,7 +46,7 @@ from server.vllm_options import MAX_TOPK_SAMPLE_LOGPROBS, max_topk_sample_logpro
 from server.worker_manager import LocalWorkerManager, WorkerManager, create_worker_manager, default_metadata, owner_id, owner_of, runtime_of
 from training import commands
 from training.commands import Command
-from training.types import TRAINER_BACKENDS, Datum, FFTConfig, FineTuningType, LoraConfig
+from training.types import TRAINER_BACKENDS, Datum, FFTConfig, FineTuningType, LoraConfig, SamplerDtype, check_sampler_dtype
 
 store = get_store()
 state = get_state_store()
@@ -305,6 +305,13 @@ class Settings(BaseModel):
   fine_tuning_type: FineTuningType | None = Field(
     default=None,
     description="lora unless set. A model restored from a checkpoint takes the checkpoint's type.",
+  )
+  sampler_dtype: SamplerDtype | None = Field(
+    default=None,
+    description=(
+      "The precision mode of the vLLM sampler: bfloat16, float32, fp8 "
+      "(platform-appropriate FP8; on TPU uses vLLM-TPU online FP8), fp8_per_block (GPU-only), or fp8_per_tensor (GPU-only)."
+    ),
   )
   recipe: Literal["rl", "sft"] | None = Field(
     default=None,
@@ -607,6 +614,8 @@ async def _extract_and_persist_model_metadata(
   fft_settings = {"weight_sync": settings.weight_sync, "fft_seed": settings.fft_seed, "fft_cpu_offload": settings.fft_cpu_offload}
   if fine_tuning_type != "full" and (given := [name for name, value in fft_settings.items() if value is not None]):
     raise ValueError(", ".join(f"{SETTINGS_PREFIX}{name}" for name in given) + " applies to fine_tuning_type=full only")
+  if settings.sampler_dtype is not None:
+    check_sampler_dtype(fine_tuning_type, settings.sampler_dtype, settings.sampler_accel_prefs)
   # Without a worker manager one static runtime serves every model.
   if settings.exclusive and worker_manager is None:
     raise ValueError("openrl.exclusive needs a server that launches workers per model")
@@ -668,6 +677,7 @@ async def _extract_and_persist_model_metadata(
     sampler_accel_prefs=settings.sampler_accel_prefs,
     trainer_device_count=settings.trainer_device_count,
     trainer_cp=settings.trainer_cp,
+    sampler_dtype=settings.sampler_dtype,
     recipe=settings.recipe,
     client_log_id=settings.client_log_id,
   )

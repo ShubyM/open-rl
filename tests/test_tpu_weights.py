@@ -2,7 +2,17 @@ import unittest
 
 import torch
 
-from server.tpu_weights import FLIPPED_ATTR, check_flipped_again, clear_flipped, flipped_modules, remember_flipped
+from server.tpu_weights import (
+  FLIPPED_ATTR,
+  SCALE_ATTR,
+  check_flipped_again,
+  check_fp8_matches_sampler_dtype,
+  check_fp8_requantized,
+  clear_flipped,
+  flipped_modules,
+  fp8_modules,
+  remember_flipped,
+)
 
 
 def model_with_flags(*flags: bool) -> torch.nn.Sequential:
@@ -56,6 +66,58 @@ class FlippedModulesTest(unittest.TestCase):
     setattr(model[1], FLIPPED_ATTR, True)
     self.assertEqual(remember_flipped(model, known), [model[0], model[1]])
     self.assertEqual(remember_flipped(model, known), [model[0], model[1]])
+
+
+def _make_fp8_layer(scale_value: float = 1.0) -> torch.nn.Module:
+  layer = torch.nn.Linear(2, 2, bias=False)
+  layer.weight = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.float8_e4m3fn), requires_grad=False)
+  setattr(layer, SCALE_ATTR, torch.full((2,), scale_value, dtype=torch.float32))
+  return layer
+
+
+class Fp8WeightsTest(unittest.TestCase):
+  def test_fp8_modules_finds_only_fp8_layers(self) -> None:
+    model = torch.nn.Sequential(_make_fp8_layer(), torch.nn.Linear(2, 2, dtype=torch.bfloat16), _make_fp8_layer())
+    self.assertEqual(fp8_modules(model), [model[0], model[2]])
+
+  def test_check_fp8_requantized_passes_with_finite_scales(self) -> None:
+    layers = [_make_fp8_layer(0.5), _make_fp8_layer(2.0)]
+    check_fp8_requantized(layers, "/ckpt")
+    check_fp8_requantized([], "/ckpt")
+
+  def test_check_fp8_requantized_fails_on_bf16_fallback(self) -> None:
+    layers = [_make_fp8_layer(), torch.nn.Linear(2, 2, dtype=torch.bfloat16)]
+    setattr(layers[1], SCALE_ATTR, torch.ones(2, dtype=torch.float32))
+    with self.assertRaisesRegex(RuntimeError, "1 of 2 TPU FP8 layers"):
+      check_fp8_requantized(layers, "/ckpt")
+
+  def test_check_fp8_requantized_fails_on_missing_or_nonfinite_scale(self) -> None:
+    missing_scale = _make_fp8_layer()
+    delattr(missing_scale, SCALE_ATTR)
+    with self.assertRaisesRegex(RuntimeError, "1 of 1 TPU FP8 layers"):
+      check_fp8_requantized([missing_scale], "/ckpt")
+
+    nan_scale = _make_fp8_layer(float("nan"))
+    with self.assertRaisesRegex(RuntimeError, "1 of 1 TPU FP8 layers"):
+      check_fp8_requantized([nan_scale], "/ckpt")
+
+    inf_scale = _make_fp8_layer(float("inf"))
+    with self.assertRaisesRegex(RuntimeError, "1 of 1 TPU FP8 layers"):
+      check_fp8_requantized([inf_scale], "/ckpt")
+
+  def test_check_fp8_matches_sampler_dtype(self) -> None:
+    fp8_model = torch.nn.Sequential(_make_fp8_layer(), torch.nn.LayerNorm(2))
+    bf16_model = torch.nn.Sequential(torch.nn.Linear(2, 2, dtype=torch.bfloat16))
+
+    self.assertEqual(check_fp8_matches_sampler_dtype(fp8_model, "fp8"), 1)
+    self.assertEqual(check_fp8_matches_sampler_dtype(bf16_model, "bfloat16"), 0)
+    self.assertEqual(check_fp8_matches_sampler_dtype(fp8_model, None), 1)
+    self.assertEqual(check_fp8_matches_sampler_dtype(bf16_model, ""), 0)
+
+    with self.assertRaisesRegex(RuntimeError, "quantized no layer to FP8"):
+      check_fp8_matches_sampler_dtype(bf16_model, "fp8")
+    with self.assertRaisesRegex(RuntimeError, "holds 1 FP8 layers"):
+      check_fp8_matches_sampler_dtype(fp8_model, "bfloat16")
 
 
 if __name__ == "__main__":

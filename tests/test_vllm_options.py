@@ -2,7 +2,19 @@ import os
 import unittest
 from unittest.mock import patch
 
-from server.vllm_options import SAMPLER_PORT, cudagraph_capture_sizes, gpu_memory_utilization, serve_args, split_stop
+from server.model_metadata import TrainingModelMetadata
+from server.vllm_options import (
+  SAMPLER_PORT,
+  TPU_FP8_QUANTIZATION,
+  cudagraph_capture_sizes,
+  engine_args,
+  gpu_memory_utilization,
+  sampler_precision_engine_kwargs,
+  serve_args,
+  split_stop,
+)
+from server.worker_manager import worker_env
+from training.types import check_sampler_dtype
 
 
 class SplitStopTest(unittest.TestCase):
@@ -65,3 +77,61 @@ class ServeArgsTest(unittest.TestCase):
     self.assertEqual(SAMPLER_PORT, 23501)
     args = serve_args("org/m", is_lora=False)
     self.assertEqual(args[:3], ["org/m", "--port", "23501"])
+
+
+class TpuFp8SamplerOptionsTest(unittest.TestCase):
+  def test_tpu_fp8_engine_args_and_serve_flags(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "fp8"}, clear=True), patch("server.vllm_options.on_tpu_platform", return_value=True):
+      self.assertEqual(
+        sampler_precision_engine_kwargs(is_lora=False),
+        {"dtype": "bfloat16", "quantization": TPU_FP8_QUANTIZATION, "kv_cache_dtype": "auto"},
+      )
+      args = engine_args(is_lora=False)
+      self.assertEqual(args["dtype"], "bfloat16")
+      self.assertEqual(args["quantization"], "fp8")
+      self.assertEqual(args["kv_cache_dtype"], "auto")
+      cli = serve_args("Qwen/Qwen3-1.7B-Base", is_lora=False)
+      self.assertEqual(cli[cli.index("--quantization") + 1], "fp8")
+      self.assertEqual(cli[cli.index("--kv-cache-dtype") + 1], "auto")
+
+  def test_tpu_rejects_gpu_only_fp8_modes(self) -> None:
+    for mode in ("fp8_per_block", "fp8_per_tensor"):
+      with (
+        patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": mode}, clear=True),
+        patch("server.vllm_options.on_tpu_platform", return_value=True),
+        self.assertRaisesRegex(ValueError, "OPEN_RL_SAMPLER_DTYPE=fp8"),
+      ):
+        sampler_precision_engine_kwargs(is_lora=False)
+
+  def test_lora_rejects_fp8(self) -> None:
+    with (
+      patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "fp8"}, clear=True),
+      patch("server.vllm_options.on_tpu_platform", return_value=True),
+      self.assertRaisesRegex(ValueError, "LoRA sampler runs in bfloat16 only"),
+    ):
+      sampler_precision_engine_kwargs(is_lora=True)
+
+  def test_invalid_sampler_dtype_raises(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "int4"}, clear=True), self.assertRaisesRegex(ValueError, "OPEN_RL_SAMPLER_DTYPE must be"):
+      sampler_precision_engine_kwargs(is_lora=False)
+
+  def test_check_sampler_dtype_tpu_validation(self) -> None:
+    check_sampler_dtype("full", "fp8", "tpu")
+    check_sampler_dtype("full", "bfloat16", "tpu")
+    for mode in ("fp8_per_block", "fp8_per_tensor"):
+      with self.assertRaisesRegex(ValueError, "openrl.sampler_dtype=fp8"):
+        check_sampler_dtype("full", mode, "tpu")
+    with self.assertRaisesRegex(ValueError, "fine_tuning_type=lora"):
+      check_sampler_dtype("lora", "fp8", "tpu")
+
+  def test_worker_env_forwards_sampler_dtype(self) -> None:
+    meta = TrainingModelMetadata(
+      base_model="Qwen/Qwen3-1.7B-Base",
+      fine_tuning_type="full",
+      sampler_accel_prefs="tpu",
+      sampler_dtype="fp8",
+    )
+    env = worker_env(meta, meta.base_model, "m1", is_lora=False, role="sampler")
+    self.assertEqual(env["OPEN_RL_SAMPLER_DTYPE"], "fp8")
+    trainer_env = worker_env(meta, meta.base_model, "m1", is_lora=False, role="trainer")
+    self.assertNotIn("OPEN_RL_SAMPLER_DTYPE", trainer_env)
