@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import math
 import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from server import api_server, proto_codec
@@ -22,7 +24,18 @@ from server.sampling_store import (
   pack_topk_rows,
   unpack_topk_b64,
 )
-from server.vllm_options import ENGINE_ENV, engine_args, logprobs_engine_kwargs, sample_params, sample_result
+from server.vllm_options import (
+  DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS,
+  DEFAULT_VLLM_MAX_LOGPROBS,
+  ENGINE_ENV,
+  MAX_TOPK_SAMPLE_LOGPROBS,
+  engine_args,
+  logprobs_engine_kwargs,
+  max_topk_sample_logprobs,
+  sample_params,
+  sample_result,
+  serve_args,
+)
 from server.vllm_sampler import _pack_vllm_topk
 from training import commands
 
@@ -31,6 +44,25 @@ class TestVllmOptionsTopK(unittest.TestCase):
   def test_engine_env_includes_logprobs_vars(self) -> None:
     self.assertIn("VLLM_LOGPROBS_MODE", ENGINE_ENV)
     self.assertIn("VLLM_MAX_LOGPROBS", ENGINE_ENV)
+
+  def test_logprobs_engine_kwargs_default_and_overrides(self) -> None:
+    with mock.patch.dict(os.environ, {}, clear=True):
+      self.assertEqual(logprobs_engine_kwargs(), {"max_logprobs": DEFAULT_VLLM_MAX_LOGPROBS})
+      self.assertEqual(max_topk_sample_logprobs(), DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS)
+      self.assertEqual(engine_args(is_lora=True)["max_logprobs"], DEFAULT_VLLM_MAX_LOGPROBS)
+      served = serve_args("org/m", is_lora=False)
+      idx = served.index("--max-logprobs")
+      self.assertEqual(served[idx + 1], str(DEFAULT_VLLM_MAX_LOGPROBS))
+
+    with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "16"}, clear=True):
+      self.assertEqual(logprobs_engine_kwargs(), {"max_logprobs": 16})
+      self.assertEqual(max_topk_sample_logprobs(), 16)
+
+    with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "2048"}, clear=True):
+      self.assertEqual(max_topk_sample_logprobs(), MAX_TOPK_SAMPLE_LOGPROBS)
+
+    with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "-1"}, clear=True), self.assertRaises(ValueError):
+      logprobs_engine_kwargs()
 
   def test_logprobs_engine_kwargs_valid_and_invalid(self) -> None:
     with mock.patch.dict(os.environ, {"VLLM_LOGPROBS_MODE": "processed_logprobs", "VLLM_MAX_LOGPROBS": "64"}, clear=False):
@@ -234,6 +266,19 @@ class TestProtoCodecAndCommandsCompat(unittest.TestCase):
       api_server.AsampleRequest(topk_sample_logprobs=-1)
     with self.assertRaises(ValidationError):
       api_server.AsampleRequest(topk_prompt_logprobs=4)
+
+  def test_accept_pool_sample_rejects_topk_above_vllm_limit_before_queuing(self) -> None:
+    req_over_default = api_server.AsampleRequest(model_id="m1", topk_sample_logprobs=DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS + 1)
+    with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(HTTPException) as ctx:
+      asyncio.run(api_server.accept_pool_sample(req_over_default, [1, 2]))
+    self.assertEqual(ctx.exception.status_code, 400)
+    self.assertIn("VLLM_MAX_LOGPROBS", str(ctx.exception.detail))
+
+    req_over_override = api_server.AsampleRequest(model_id="m1", topk_sample_logprobs=32)
+    with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "16"}, clear=True), self.assertRaises(HTTPException) as ctx2:
+      asyncio.run(api_server.accept_pool_sample(req_over_override, [1, 2]))
+    self.assertEqual(ctx2.exception.status_code, 400)
+    self.assertIn("(16)", str(ctx2.exception.detail))
 
 
 if __name__ == "__main__":

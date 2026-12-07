@@ -42,7 +42,7 @@ from server.sampling_dispatcher import SAMPLE_DEADLINE_SECONDS
 from server.sampling_store import SamplingStore, decode_topk_rows
 from server.session_registry import SessionRegistry
 from server.store import get_state_store, get_store
-from server.vllm_options import split_stop
+from server.vllm_options import MAX_TOPK_SAMPLE_LOGPROBS, max_topk_sample_logprobs, split_stop
 from server.worker_manager import LocalWorkerManager, WorkerManager, create_worker_manager, default_metadata, owner_id, owner_of, runtime_of
 from training import commands
 from training.commands import Command
@@ -471,7 +471,7 @@ class AsampleRequest(BaseModel):
   num_samples: int = 1
   # The SDK has sent this under both names.
   prompt_logprobs: bool = Field(default=False, validation_alias=AliasChoices("prompt_logprobs", "include_prompt_logprobs"))
-  topk_sample_logprobs: int = Field(default=0, ge=0, le=1024)
+  topk_sample_logprobs: int = Field(default=0, ge=0, le=MAX_TOPK_SAMPLE_LOGPROBS)
   topk_prompt_logprobs: int = Field(default=0, ge=0, le=0)
   model_id: str | None = None
   sampling_session_id: str | None = None
@@ -1552,6 +1552,12 @@ async def wait_until_visible(path: Path) -> bool:
 
 async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
   """Missing weights are a 400, never a fallback to other weights."""
+  max_k = max_topk_sample_logprobs()
+  if req.topk_sample_logprobs > max_k:
+    raise HTTPException(
+      status_code=400,
+      detail=f"topk_sample_logprobs={req.topk_sample_logprobs} exceeds configured vLLM limit ({max_k}); set VLLM_MAX_LOGPROBS to raise it",
+    )
   ref = sampling_ref(req.model_id or req.sampling_session_id or "")
   lookup_id = base_model_id_from_sampling_ref(ref) or ref
   meta = await get_model_metadata(state, lookup_id)

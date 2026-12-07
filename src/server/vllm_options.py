@@ -6,6 +6,12 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 LOGPROBS_MODES = ("raw_logprobs", "processed_logprobs")
+# Default and hard upper bounds for `topk_sample_logprobs` on vLLM samplers.
+# vLLM's stock default is 20, which would reject common K=64 requests at runtime if omitted.
+# Allocate +1 in the default engine cap to cover the extra candidate slot when the sampled token falls outside top-K.
+DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS = 64
+MAX_TOPK_SAMPLE_LOGPROBS = 1024
+DEFAULT_VLLM_MAX_LOGPROBS = DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS + 1
 
 # Every setting the sampler engine reads from the environment. The API server passes each one to sampler pods, so an
 # engine in the sampler's process and a vllm serve replica see the same values. VLLM_ARCHITECTURE_OVERRIDE depends on
@@ -24,16 +30,32 @@ ENGINE_ENV = (
 )
 
 
+def vllm_max_logprobs() -> int:
+  """Effective vLLM `max_logprobs` engine cap: explicit VLLM_MAX_LOGPROBS, else DEFAULT_VLLM_MAX_LOGPROBS."""
+  raw = os.getenv("VLLM_MAX_LOGPROBS")
+  if not raw:
+    return DEFAULT_VLLM_MAX_LOGPROBS
+  value = int(raw)
+  if value < 0:
+    raise ValueError(f"VLLM_MAX_LOGPROBS must be >= 0, got {value}")
+  return value
+
+
+def max_topk_sample_logprobs() -> int:
+  """Maximum `topk_sample_logprobs` a vLLM sampler can serve under the active VLLM_MAX_LOGPROBS setting."""
+  if not os.getenv("VLLM_MAX_LOGPROBS"):
+    return DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS
+  return min(MAX_TOPK_SAMPLE_LOGPROBS, vllm_max_logprobs())
+
+
 def logprobs_engine_kwargs() -> dict[str, Any]:
   """Which distribution the sampler's logprobs describe, and how many it may return."""
-  kwargs: dict[str, Any] = {}
+  kwargs: dict[str, Any] = {"max_logprobs": vllm_max_logprobs()}
   mode = os.getenv("VLLM_LOGPROBS_MODE")
   if mode:
     if mode not in LOGPROBS_MODES:
       raise ValueError(f"VLLM_LOGPROBS_MODE must be one of {', '.join(LOGPROBS_MODES)}, got {mode!r}")
     kwargs["logprobs_mode"] = mode
-  if max_logprobs := os.getenv("VLLM_MAX_LOGPROBS"):
-    kwargs["max_logprobs"] = int(max_logprobs)
   return kwargs
 
 
