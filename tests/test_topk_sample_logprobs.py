@@ -46,7 +46,7 @@ class TestVllmOptionsTopK(unittest.TestCase):
     self.assertIn("VLLM_MAX_LOGPROBS", ENGINE_ENV)
 
   def test_logprobs_engine_kwargs_default_and_overrides(self) -> None:
-    with mock.patch.dict(os.environ, {}, clear=True):
+    with mock.patch("server.vllm_options.on_tpu_platform", return_value=False), mock.patch.dict(os.environ, {}, clear=True):
       self.assertEqual(logprobs_engine_kwargs(), {"max_logprobs": DEFAULT_VLLM_MAX_LOGPROBS})
       self.assertEqual(max_topk_sample_logprobs(), DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS)
       self.assertEqual(engine_args(is_lora=True)["max_logprobs"], DEFAULT_VLLM_MAX_LOGPROBS)
@@ -54,15 +54,35 @@ class TestVllmOptionsTopK(unittest.TestCase):
       idx = served.index("--max-logprobs")
       self.assertEqual(served[idx + 1], str(DEFAULT_VLLM_MAX_LOGPROBS))
 
+    with mock.patch("server.vllm_options.on_tpu_platform", return_value=True), mock.patch.dict(os.environ, {}, clear=True):
+      self.assertEqual(logprobs_engine_kwargs(), {"max_logprobs": 0})
+      self.assertEqual(max_topk_sample_logprobs(), 0)
+      self.assertEqual(engine_args(is_lora=True)["max_logprobs"], 0)
+      served_tpu = serve_args("org/m", is_lora=False)
+      idx_tpu = served_tpu.index("--max-logprobs")
+      self.assertEqual(served_tpu[idx_tpu + 1], "0")
+
+    with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "0"}, clear=True):
+      self.assertEqual(logprobs_engine_kwargs(), {"max_logprobs": 0})
+      self.assertEqual(max_topk_sample_logprobs(), 0)
+
     with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "16"}, clear=True):
       self.assertEqual(logprobs_engine_kwargs(), {"max_logprobs": 16})
       self.assertEqual(max_topk_sample_logprobs(), 16)
 
+    with mock.patch("server.vllm_options.on_tpu_platform", return_value=True), mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "-1"}, clear=True):
+      self.assertEqual(logprobs_engine_kwargs(), {"max_logprobs": -1})
+      self.assertEqual(max_topk_sample_logprobs(), MAX_TOPK_SAMPLE_LOGPROBS)
+      self.assertEqual(engine_args(is_lora=True)["max_logprobs"], -1)
+
     with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "2048"}, clear=True):
       self.assertEqual(max_topk_sample_logprobs(), MAX_TOPK_SAMPLE_LOGPROBS)
 
-    with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "-1"}, clear=True), self.assertRaises(ValueError):
-      logprobs_engine_kwargs()
+    with mock.patch.dict(os.environ, {"VLLM_MAX_LOGPROBS": "-2"}, clear=True):
+      with self.assertRaises(ValueError):
+        logprobs_engine_kwargs()
+      with self.assertRaises(ValueError):
+        max_topk_sample_logprobs()
 
   def test_logprobs_engine_kwargs_valid_and_invalid(self) -> None:
     with mock.patch.dict(os.environ, {"VLLM_LOGPROBS_MODE": "processed_logprobs", "VLLM_MAX_LOGPROBS": "64"}, clear=False):
@@ -217,6 +237,32 @@ class TestSamplingDispatcherTopK(unittest.TestCase):
     compact = to_result(body, record, compact=True)
     decoded = decode_topk_rows(compact["sequences"][0])
     self.assertEqual([tid for tid, _ in decoded[0]], [4, 7, 99])
+
+  def test_to_result_rejects_non_object_content_entries_and_preserves_null_logprob_fallback(self) -> None:
+    record = {"include_prompt_logprobs": False, "topk_sample_logprobs": 0}
+    bad_body = {
+      "choices": [
+        {
+          "token_ids": [7],
+          "finish_reason": "stop",
+          "logprobs": {"content": [None]},
+        }
+      ]
+    }
+    with self.assertRaisesRegex(ValueError, "vLLM content entries must be objects"):
+      to_result(bad_body, record)
+
+    null_lp_body = {
+      "choices": [
+        {
+          "token_ids": [7],
+          "finish_reason": "stop",
+          "logprobs": {"content": [{"logprob": None}]},
+        }
+      ]
+    }
+    res = to_result(null_lp_body, record)
+    self.assertEqual(res["sequences"][0]["logprobs"], [-9999.0])
 
 
 class TestProtoCodecAndCommandsCompat(unittest.TestCase):

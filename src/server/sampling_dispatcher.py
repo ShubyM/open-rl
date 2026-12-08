@@ -121,6 +121,8 @@ def to_result(body: dict[str, Any], record: dict[str, Any], *, compact: bool = F
   topk_packed: list[dict[str, Any]] = []
   for c in body["choices"]:
     content = c["logprobs"]["content"]
+    if not all(isinstance(e, dict) for e in content):
+      raise ValueError("vLLM content entries must be objects")
     logprobs = [float(e["logprob"]) if e.get("logprob") is not None else -9999.0 for e in content]
     if topk_k > 0 and compact:
       topk_packed.append(_pack_content_topk(content, topk_k))

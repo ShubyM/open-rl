@@ -31,21 +31,31 @@ ENGINE_ENV = (
 
 
 def vllm_max_logprobs() -> int:
-  """Effective vLLM `max_logprobs` engine cap: explicit VLLM_MAX_LOGPROBS, else DEFAULT_VLLM_MAX_LOGPROBS."""
+  """Effective vLLM `max_logprobs` engine cap.
+
+  Explicit `VLLM_MAX_LOGPROBS` wins (including vLLM's `-1` unlimited sentinel).
+  When unset, GPU samplers default to `DEFAULT_VLLM_MAX_LOGPROBS` (65, covering
+  `K=64 + 1` extra candidate slot with zero overhead when `logprobs=0`), while
+  TPU samplers default to `0` to avoid per-step top-K overhead on TPU when
+  `topk_sample_logprobs` is not requested.
+  """
   raw = os.getenv("VLLM_MAX_LOGPROBS")
   if not raw:
-    return DEFAULT_VLLM_MAX_LOGPROBS
+    return 0 if on_tpu_platform() else DEFAULT_VLLM_MAX_LOGPROBS
   value = int(raw)
-  if value < 0:
-    raise ValueError(f"VLLM_MAX_LOGPROBS must be >= 0, got {value}")
+  if value < -1:
+    raise ValueError(f"VLLM_MAX_LOGPROBS must be >= -1, got {value}")
   return value
 
 
 def max_topk_sample_logprobs() -> int:
   """Maximum `topk_sample_logprobs` a vLLM sampler can serve under the active VLLM_MAX_LOGPROBS setting."""
   if not os.getenv("VLLM_MAX_LOGPROBS"):
-    return DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS
-  return min(MAX_TOPK_SAMPLE_LOGPROBS, vllm_max_logprobs())
+    return 0 if on_tpu_platform() else DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS
+  limit = vllm_max_logprobs()
+  if limit == -1:
+    return MAX_TOPK_SAMPLE_LOGPROBS
+  return min(MAX_TOPK_SAMPLE_LOGPROBS, limit)
 
 
 def logprobs_engine_kwargs() -> dict[str, Any]:
@@ -202,8 +212,6 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
   # A checkpoint's generation_config.json could add sampling params the client never asked for, such as a repetition penalty.
   args["generation_config"] = "vllm"
   args["max_model_len"] = int(os.getenv("VLLM_MAX_MODEL_LEN", "8192"))
-  # With vLLM's default of 20, the runner also computes a top-20 over the vocabulary on every decode step which is not needed for OpenRL.
-  args["max_logprobs"] = 0
   # vLLM's own default of 0.92 has run FFT delta applies out of memory on an L4.
   args["gpu_memory_utilization"] = gpu_memory_utilization()
   args.update(sampler_batch_limits())
