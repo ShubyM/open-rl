@@ -1330,53 +1330,61 @@ func TestRoleLabelFalseDeniesTheRole(t *testing.T) {
 	}
 }
 
-// A MultiGPU workload is never shareable, so it uses a ResourceClaimTemplate
-// for exactly its device count (even with exclusive: false) and creates zero
-// ClaimLedgers. One that no node can hold says so rather than cutting a template.
-func TestMultiGPUWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
-	pair := worker("tp2", "model-a", openrlv1alpha1.RoleTrainer, "24Gi")
-	pair.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: openrlv1alpha1.AcceleratorModeMultiGPU, Devices: 2, Memory: resource.MustParse("24Gi")}
-	r := newReconciler(t, append(enabledNode(), pair)...)
+// A MultiDevice workload (and legacy MultiGPU alias) is never shareable, so it
+// uses a ResourceClaimTemplate for exactly its device count (even with
+// exclusive: false) and creates zero ClaimLedgers. One that no node can hold
+// says so rather than cutting a template.
+func TestMultiDeviceWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
+	for _, mode := range []openrlv1alpha1.AcceleratorMode{
+		openrlv1alpha1.AcceleratorModeMultiDevice,
+		openrlv1alpha1.AcceleratorModeMultiGPU,
+	} {
+		t.Run(string(mode), func(t *testing.T) {
+			pair := worker("tp2", "model-a", openrlv1alpha1.RoleTrainer, "24Gi")
+			pair.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: mode, Devices: 2, Memory: resource.MustParse("24Gi")}
+			r := newReconciler(t, append(enabledNode(), pair)...)
 
-	runReconcile(t, r, "tp2")
-	placed := getWorker(t, r, "tp2")
-	if placed.Status.Phase != openrlv1alpha1.PhasePlacing || placed.Status.PodName == "" {
-		t.Fatalf("status = %+v, want Placing with a pod", placed.Status)
-	}
-	if placed.Status.ClaimName != "" {
-		t.Fatalf("status.ClaimName = %q, want empty until pod.Status.ResourceClaimStatuses populates", placed.Status.ClaimName)
-	}
-	tmplName := claimNameFor(pair)
-	var tmpl resourcev1.ResourceClaimTemplate
-	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: tmplName}, &tmpl); err != nil {
-		t.Fatalf("claim template: %v", err)
-	}
-	tiers := tmpl.Spec.Spec.Devices.Requests[0].FirstAvailable
-	if len(tiers) != 1 || tiers[0].Count != 2 {
-		t.Fatalf("firstAvailable = %+v, want one two-device tier", tiers)
-	}
-	cel := tiers[0].Selectors[0].CEL.Expression
-	if !strings.Contains(cel, fmt.Sprintf(`quantity("%d")) >= 0`, 24*placement.GiB)) || !strings.Contains(cel, `quantity("96Gi")) <= 0`) {
-		t.Errorf("claim template CEL = %q, want the 24Gi per-device floor and the 96Gi ceiling", cel)
-	}
-	var ledgers openrlv1alpha1.ClaimLedgerList
-	if err := r.List(context.Background(), &ledgers, client.InNamespace(testNamespace)); err != nil {
-		t.Fatal(err)
-	}
-	if len(ledgers.Items) != 0 {
-		t.Fatalf("ledgers = %d, want 0 for MultiGPU template workload", len(ledgers.Items))
-	}
+			runReconcile(t, r, "tp2")
+			placed := getWorker(t, r, "tp2")
+			if placed.Status.Phase != openrlv1alpha1.PhasePlacing || placed.Status.PodName == "" {
+				t.Fatalf("status = %+v, want Placing with a pod", placed.Status)
+			}
+			if placed.Status.ClaimName != "" {
+				t.Fatalf("status.ClaimName = %q, want empty until pod.Status.ResourceClaimStatuses populates", placed.Status.ClaimName)
+			}
+			tmplName := claimNameFor(pair)
+			var tmpl resourcev1.ResourceClaimTemplate
+			if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: tmplName}, &tmpl); err != nil {
+				t.Fatalf("claim template: %v", err)
+			}
+			tiers := tmpl.Spec.Spec.Devices.Requests[0].FirstAvailable
+			if len(tiers) != 1 || tiers[0].Count != 2 {
+				t.Fatalf("firstAvailable = %+v, want one two-device tier", tiers)
+			}
+			cel := tiers[0].Selectors[0].CEL.Expression
+			if !strings.Contains(cel, fmt.Sprintf(`quantity("%d")) >= 0`, 24*placement.GiB)) || !strings.Contains(cel, `quantity("96Gi")) <= 0`) {
+				t.Errorf("claim template CEL = %q, want the 24Gi per-device floor and the 96Gi ceiling", cel)
+			}
+			var ledgers openrlv1alpha1.ClaimLedgerList
+			if err := r.List(context.Background(), &ledgers, client.InNamespace(testNamespace)); err != nil {
+				t.Fatal(err)
+			}
+			if len(ledgers.Items) != 0 {
+				t.Fatalf("ledgers = %d, want 0 for %s template workload", len(ledgers.Items), mode)
+			}
 
-	// Four devices on a two-device node: never, and the reason names the shape.
-	quad := worker("tp4", "model-b", openrlv1alpha1.RoleTrainer, "24Gi")
-	quad.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: openrlv1alpha1.AcceleratorModeMultiGPU, Devices: 4, Memory: resource.MustParse("24Gi")}
-	if err := r.Create(context.Background(), quad); err != nil {
-		t.Fatalf("create tp4: %v", err)
-	}
-	runReconcile(t, r, "tp4")
-	waiting := getWorker(t, r, "tp4")
-	if waiting.Status.PodName != "" || !strings.Contains(waiting.Status.Reason, "4 device(s)") {
-		t.Fatalf("status = %+v, want no pod and a reason naming four devices", waiting.Status)
+			// Four devices on a two-device node: never, and the reason names the shape.
+			quad := worker("tp4", "model-b", openrlv1alpha1.RoleTrainer, "24Gi")
+			quad.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: mode, Devices: 4, Memory: resource.MustParse("24Gi")}
+			if err := r.Create(context.Background(), quad); err != nil {
+				t.Fatalf("create tp4: %v", err)
+			}
+			runReconcile(t, r, "tp4")
+			waiting := getWorker(t, r, "tp4")
+			if waiting.Status.PodName != "" || !strings.Contains(waiting.Status.Reason, "4 device(s)") {
+				t.Fatalf("status = %+v, want no pod and a reason naming four devices", waiting.Status)
+			}
+		})
 	}
 }
 

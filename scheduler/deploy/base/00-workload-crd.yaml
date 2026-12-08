@@ -79,7 +79,7 @@ spec:
                   is placed by.
                 properties:
                   devices:
-                    description: Devices is how many devices a MultiGPU claim asks
+                    description: Devices is how many devices a MultiDevice claim asks
                       for, all on one node.
                     format: int32
                     minimum: 2
@@ -89,14 +89,16 @@ spec:
                     - type: integer
                     - type: string
                     description: |-
-                      Memory is peak accelerator memory: the total for SingleGPU, the peak
-                      per device for MultiGPU. Never re-estimated.
+                      Memory is peak accelerator memory: the total for SingleDevice, the peak
+                      per device for MultiDevice. Never re-estimated.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                   mode:
-                    default: SingleGPU
+                    default: SingleDevice
                     description: Mode is the claim shape Memory describes.
                     enum:
+                    - SingleDevice
+                    - MultiDevice
                     - SingleGPU
                     - MultiGPU
                     type: string
@@ -111,11 +113,11 @@ spec:
                 - memory
                 type: object
                 x-kubernetes-validations:
-                - message: MultiGPU needs devices >= 2
-                  rule: self.mode != 'MultiGPU' || (has(self.devices) && self.devices
-                    >= 2)
-                - message: devices is only for MultiGPU
-                  rule: self.mode == 'MultiGPU' || !has(self.devices)
+                - message: MultiDevice needs devices >= 2
+                  rule: '!(self.mode in [''MultiDevice'', ''MultiGPU'']) || (has(self.devices)
+                    && self.devices >= 2)'
+                - message: devices is only for MultiDevice
+                  rule: self.mode in ['MultiDevice', 'MultiGPU'] || !has(self.devices)
               exclusive:
                 default: true
                 description: |-

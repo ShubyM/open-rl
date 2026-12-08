@@ -356,10 +356,10 @@ def network_policy_body(pool: str, owner: str) -> dict[str, Any]:
 
 
 def accelerator_spec(worker: Worker) -> dict[str, Any]:
-  """A torchrun group asks for its devices, each sized for a whole replica."""
+  """A multi-device worker asks for its devices, each sized for its per-device peak."""
   if worker.devices > 1:
-    return {"mode": "MultiGPU", "devices": worker.devices, "memory": worker.footprint.accelerator}
-  return {"mode": "SingleGPU", "memory": worker.footprint.accelerator}
+    return {"mode": "MultiDevice", "devices": worker.devices, "memory": worker.footprint.accelerator}
+  return {"mode": "SingleDevice", "memory": worker.footprint.accelerator}
 
 
 def pod_group_name(owner: str) -> str:

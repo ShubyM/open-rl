@@ -52,17 +52,27 @@ const (
 )
 
 // AcceleratorMode names the claim shape the workload is asking for.
-// SingleGPU is one device with room for Memory. MultiGPU is Devices whole
-// devices on one node for a runtime that drives them as one torchrun group
+// SingleDevice is one device with room for Memory. MultiDevice is Devices whole
+// devices on one node for a runtime that drives them as one distributed group
 // (tensor, context or data parallel); such a claim is exclusive and never
-// time-slice shared.
-// +kubebuilder:validation:Enum=SingleGPU;MultiGPU
+// time-slice shared. SingleGPU and MultiGPU are deprecated aliases retained for
+// backward compatibility with existing Workload specs.
+// +kubebuilder:validation:Enum=SingleDevice;MultiDevice;SingleGPU;MultiGPU
 type AcceleratorMode string
 
 const (
+	AcceleratorModeSingleDevice AcceleratorMode = "SingleDevice"
+	AcceleratorModeMultiDevice  AcceleratorMode = "MultiDevice"
+	// Deprecated: use AcceleratorModeSingleDevice.
 	AcceleratorModeSingleGPU AcceleratorMode = "SingleGPU"
-	AcceleratorModeMultiGPU  AcceleratorMode = "MultiGPU"
+	// Deprecated: use AcceleratorModeMultiDevice.
+	AcceleratorModeMultiGPU AcceleratorMode = "MultiGPU"
 )
+
+// IsMulti reports whether the mode requests multiple devices on one node.
+func (m AcceleratorMode) IsMulti() bool {
+	return m == AcceleratorModeMultiDevice || m == AcceleratorModeMultiGPU
+}
 
 // AcceleratorType is the kind of device a workload runs on, and a workload
 // lands only on nodes of its type. A GPU workload gets a DRA claim; a TPU
@@ -77,22 +87,22 @@ const (
 
 // AcceleratorSpec is the estimator's accelerator requirement: a claim shape
 // the process can actually drive, so placement never guesses a count.
-// +kubebuilder:validation:XValidation:rule="self.mode != 'MultiGPU' || (has(self.devices) && self.devices >= 2)",message="MultiGPU needs devices >= 2"
-// +kubebuilder:validation:XValidation:rule="self.mode == 'MultiGPU' || !has(self.devices)",message="devices is only for MultiGPU"
+// +kubebuilder:validation:XValidation:rule="!(self.mode in ['MultiDevice', 'MultiGPU']) || (has(self.devices) && self.devices >= 2)",message="MultiDevice needs devices >= 2"
+// +kubebuilder:validation:XValidation:rule="self.mode in ['MultiDevice', 'MultiGPU'] || !has(self.devices)",message="devices is only for MultiDevice"
 type AcceleratorSpec struct {
 	// Type is the kind of device: GPU or TPU.
 	// +kubebuilder:default=GPU
 	Type AcceleratorType `json:"type,omitempty"`
 
 	// Mode is the claim shape Memory describes.
-	// +kubebuilder:default=SingleGPU
+	// +kubebuilder:default=SingleDevice
 	Mode AcceleratorMode `json:"mode,omitempty"`
 
-	// Memory is peak accelerator memory: the total for SingleGPU, the peak
-	// per device for MultiGPU. Never re-estimated.
+	// Memory is peak accelerator memory: the total for SingleDevice, the peak
+	// per device for MultiDevice. Never re-estimated.
 	Memory resource.Quantity `json:"memory"`
 
-	// Devices is how many devices a MultiGPU claim asks for, all on one node.
+	// Devices is how many devices a MultiDevice claim asks for, all on one node.
 	// +kubebuilder:validation:Minimum=2
 	// +optional
 	Devices int32 `json:"devices,omitempty"`

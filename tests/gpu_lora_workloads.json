@@ -15,7 +15,7 @@
       "modelID": "Qwen/Qwen3-0.6B",
       "ownerID": "qwen-qwen3-0-6b-fb68f5a6",
       "accelerator": {
-        "mode": "SingleGPU",
+        "mode": "SingleDevice",
         "memory": "6Gi"
       },
       "workerContainerName": "worker",
@@ -183,7 +183,7 @@
       "modelID": "Qwen/Qwen3-0.6B",
       "ownerID": "qwen-qwen3-0-6b-fb68f5a6",
       "accelerator": {
-        "mode": "SingleGPU",
+        "mode": "SingleDevice",
         "memory": "10Gi"
       },
       "workerContainerName": "worker",

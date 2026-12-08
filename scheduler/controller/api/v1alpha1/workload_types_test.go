@@ -40,3 +40,52 @@ func TestCRDDefaultsAcceleratorTypeToGPU(t *testing.T) {
 		t.Errorf("enum = %v, want %v", field["enum"], want)
 	}
 }
+
+func TestCRDDefaultsAcceleratorModeToSingleDevice(t *testing.T) {
+	raw, err := os.ReadFile("../../../deploy/base/00-workload-crd.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd map[string]any
+	if err := yaml.Unmarshal(raw, &crd); err != nil {
+		t.Fatal(err)
+	}
+	node := any(crd)
+	for _, key := range []any{"spec", "versions", 0, "schema", "openAPIV3Schema", "properties", "spec",
+		"properties", "accelerator", "properties", "mode"} {
+		switch k := key.(type) {
+		case string:
+			node = node.(map[string]any)[k]
+		case int:
+			node = node.([]any)[k]
+		}
+		if node == nil {
+			t.Fatalf("CRD has no %v on the path to spec.accelerator.mode", key)
+		}
+	}
+	field := node.(map[string]any)
+	if field["default"] != string(AcceleratorModeSingleDevice) {
+		t.Errorf("default = %v, want SingleDevice", field["default"])
+	}
+	if want := []any{"SingleDevice", "MultiDevice", "SingleGPU", "MultiGPU"}; !reflect.DeepEqual(field["enum"], want) {
+		t.Errorf("enum = %v, want %v", field["enum"], want)
+	}
+}
+
+func TestAcceleratorModeIsMulti(t *testing.T) {
+	cases := []struct {
+		mode AcceleratorMode
+		want bool
+	}{
+		{"", false},
+		{AcceleratorModeSingleDevice, false},
+		{AcceleratorModeSingleGPU, false},
+		{AcceleratorModeMultiDevice, true},
+		{AcceleratorModeMultiGPU, true},
+	}
+	for _, tc := range cases {
+		if got := tc.mode.IsMulti(); got != tc.want {
+			t.Errorf("AcceleratorMode(%q).IsMulti() = %v, want %v", tc.mode, got, tc.want)
+		}
+	}
+}

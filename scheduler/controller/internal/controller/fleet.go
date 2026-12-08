@@ -404,12 +404,12 @@ func requestFrom(worker *openrlv1alpha1.Workload) placement.Request {
 		// The CR name: the one identity Kubernetes already guarantees unique.
 		// Model id is model configuration, not object identity.
 		WorkerID: worker.Name,
-		// SingleGPU: one device. MultiGPU widens this below.
+		// SingleDevice: one device. MultiDevice widens this below.
 		MaxDevices:       1,
 		HostRequestBytes: hostRequestBytes(worker),
 	}
-	if spec.Accelerator.Mode == openrlv1alpha1.AcceleratorModeMultiGPU {
-		// A torchrun group drives exactly the devices it asked for, and it
+	if spec.Accelerator.Mode.IsMulti() {
+		// A multi-device group drives exactly the devices it asked for, and it
 		// never parks: the claim is exclusive whatever the spec says.
 		request.Devices = int(spec.Accelerator.Devices)
 		request.MaxDevices = request.Devices

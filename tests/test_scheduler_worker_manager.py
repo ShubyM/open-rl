@@ -130,7 +130,9 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertEqual(trainer["spec"]["ownerID"], sampler["spec"]["ownerID"])
     self.assertEqual(trainer["spec"]["trainingKind"], "lora")
     self.assertTrue(trainer["spec"]["exclusive"])
-    self.assertEqual(trainer["spec"]["accelerator"], {"mode": "SingleGPU", "memory": footprint("Qwen/Qwen2.5-0.5B", "lora", "trainer").accelerator})
+    self.assertEqual(
+      trainer["spec"]["accelerator"], {"mode": "SingleDevice", "memory": footprint("Qwen/Qwen2.5-0.5B", "lora", "trainer").accelerator}
+    )
     t_container = trainer["spec"]["template"]["spec"]["containers"][0]
     s_container = sampler["spec"]["template"]["spec"]["containers"][0]
     self.assertEqual(t_container["command"][-1], "server.training_requests_processor")
@@ -225,7 +227,7 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
   def test_a_tpu_trainer_pod(self) -> None:
     trainer, _ = self.tpu_workloads()
     fp = footprint("Qwen/Qwen3-0.6B", "lora", "trainer", accelerator="tpu")
-    self.assertEqual(trainer["spec"]["accelerator"], {"type": "TPU", "mode": "SingleGPU", "memory": fp.accelerator})
+    self.assertEqual(trainer["spec"]["accelerator"], {"type": "TPU", "mode": "SingleDevice", "memory": fp.accelerator})
     template_spec = trainer["spec"]["template"]["spec"]
     container = template_spec["containers"][0]
     env = {e["name"]: e.get("value") for e in container["env"]}
@@ -244,7 +246,7 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
   def test_a_tpu_sampler_pod(self) -> None:
     _, sampler = self.tpu_workloads()
     fp = footprint("Qwen/Qwen3-0.6B", "lora", "sampler", accelerator="tpu")
-    self.assertEqual(sampler["spec"]["accelerator"], {"type": "TPU", "mode": "SingleGPU", "memory": fp.accelerator})
+    self.assertEqual(sampler["spec"]["accelerator"], {"type": "TPU", "mode": "SingleDevice", "memory": fp.accelerator})
     template_spec = sampler["spec"]["template"]["spec"]
     container = template_spec["containers"][0]
     env = {e["name"]: e.get("value") for e in container["env"]}
@@ -522,7 +524,7 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertEqual(trainer["metadata"]["name"], "lora-job-dp-0-trainer")
     self.assertTrue(trainer["spec"]["exclusive"])
     one = footprint("Qwen/Qwen3-0.6B", "lora", "trainer")
-    self.assertEqual(trainer["spec"]["accelerator"], {"mode": "MultiGPU", "devices": 4, "memory": one.accelerator})
+    self.assertEqual(trainer["spec"]["accelerator"], {"mode": "MultiDevice", "devices": 4, "memory": one.accelerator})
     pod = trainer["spec"]["template"]["spec"]
     container = pod["containers"][0]
     self.assertEqual(container["command"][:6], ["python", "-u", "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=4"])
@@ -534,7 +536,7 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertEqual(container["resources"]["requests"]["memory"], f"{-(-one.host_request_bytes * 4 // 2**30)}Gi")
     # The sampler is the usual single-GPU one, alone with this job.
     self.assertEqual(sampler["metadata"]["name"], "lora-job-dp-0-sampler")
-    self.assertEqual(sampler["spec"]["accelerator"]["mode"], "SingleGPU")
+    self.assertEqual(sampler["spec"]["accelerator"]["mode"], "SingleDevice")
     self.assertTrue(sampler["spec"]["exclusive"])
 
   def test_a_context_parallel_trainer_gets_its_cp_size(self) -> None:
@@ -691,7 +693,7 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     names = [w["metadata"]["name"] for w in self.api.created]
     self.assertEqual(names, ["lora-job-sr-0-trainer", "lora-job-sr-0-sampler", "lora-job-sr-1-sampler", "lora-job-sr-2-sampler"])
     for sampler in self.api.created[1:]:
-      self.assertEqual(sampler["spec"]["accelerator"]["mode"], "SingleGPU")
+      self.assertEqual(sampler["spec"]["accelerator"]["mode"], "SingleDevice")
       self.assertEqual(sampler["spec"]["ownerID"], "job-sr")
     self.assertEqual(sorted(self.api.deleted), sorted(names))
 
