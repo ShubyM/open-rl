@@ -68,17 +68,22 @@ class FlippedModulesTest(unittest.TestCase):
     self.assertEqual(remember_flipped(model, known), [model[0], model[1]])
 
 
-def _make_fp8_layer(scale_value: float = 1.0) -> torch.nn.Module:
+def _make_fp8_layer(scale_value: float = 1.0, flipped: bool = True) -> torch.nn.Module:
   layer = torch.nn.Linear(2, 2, bias=False)
   layer.weight = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.float8_e4m3fn), requires_grad=False)
   setattr(layer, SCALE_ATTR, torch.full((2,), scale_value, dtype=torch.float32))
+  if flipped:
+    setattr(layer, FLIPPED_ATTR, True)
   return layer
 
 
 class Fp8WeightsTest(unittest.TestCase):
-  def test_fp8_modules_finds_only_fp8_layers(self) -> None:
-    model = torch.nn.Sequential(_make_fp8_layer(), torch.nn.Linear(2, 2, dtype=torch.bfloat16), _make_fp8_layer())
-    self.assertEqual(fp8_modules(model), [model[0], model[2]])
+  def test_fp8_modules_finds_only_tpu_fp8_layers(self) -> None:
+    gpu_fp8 = _make_fp8_layer(flipped=False)
+    delattr(gpu_fp8, SCALE_ATTR)
+    gpu_fp8.weight_scale_inv = torch.ones((1, 1), dtype=torch.float32)
+    model = torch.nn.Sequential(_make_fp8_layer(), torch.nn.Linear(2, 2, dtype=torch.bfloat16), gpu_fp8, _make_fp8_layer())
+    self.assertEqual(fp8_modules(model), [model[0], model[3]])
 
   def test_check_fp8_requantized_passes_with_finite_scales(self) -> None:
     layers = [_make_fp8_layer(0.5), _make_fp8_layer(2.0)]

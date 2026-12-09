@@ -59,6 +59,8 @@ class TPUWeightTransferExtension:
   def finish_weight_update(self) -> None:
     if not self._weight_update_active:
       raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
-    with set_current_vllm_config(self.vllm_config):
-      self._open_rl_engine().finish_weight_update()
+    try:
+      with set_current_vllm_config(self.vllm_config):
+        self._open_rl_engine().finish_weight_update()
+    finally:
       self._weight_update_active = False

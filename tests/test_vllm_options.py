@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from server.model_metadata import TrainingModelMetadata
 from server.vllm_options import (
+  ENGINE_ENV,
   SAMPLER_PORT,
   TPU_FP8_QUANTIZATION,
   cudagraph_capture_sizes,
@@ -135,3 +136,4 @@ class TpuFp8SamplerOptionsTest(unittest.TestCase):
     self.assertEqual(env["OPEN_RL_SAMPLER_DTYPE"], "fp8")
     trainer_env = worker_env(meta, meta.base_model, "m1", is_lora=False, role="trainer")
     self.assertNotIn("OPEN_RL_SAMPLER_DTYPE", trainer_env)
+    self.assertNotIn("OPEN_RL_SAMPLER_DTYPE", ENGINE_ENV)

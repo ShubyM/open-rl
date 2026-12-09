@@ -615,6 +615,8 @@ async def _extract_and_persist_model_metadata(
   if fine_tuning_type != "full" and (given := [name for name, value in fft_settings.items() if value is not None]):
     raise ValueError(", ".join(f"{SETTINGS_PREFIX}{name}" for name in given) + " applies to fine_tuning_type=full only")
   if settings.sampler_dtype is not None:
+    if worker_manager is None:
+      raise ValueError("openrl.sampler_dtype needs a server that launches workers per model")
     check_sampler_dtype(fine_tuning_type, settings.sampler_dtype, settings.sampler_accel_prefs)
   # Without a worker manager one static runtime serves every model.
   if settings.exclusive and worker_manager is None:

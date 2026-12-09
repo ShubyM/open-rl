@@ -56,8 +56,8 @@ def _has_fp8_weight(module: torch.nn.Module) -> bool:
 
 
 def fp8_modules(model: torch.nn.Module) -> list[torch.nn.Module]:
-  """The layers holding an FP8 weight. None on a BF16 sampler."""
-  return [module for module in model.modules() if _has_fp8_weight(module)]
+  """The TPU layers holding an FP8 weight. None on GPU or a BF16 sampler."""
+  return [module for module in model.modules() if getattr(module, FLIPPED_ATTR, False) and _has_fp8_weight(module)]
 
 
 def check_fp8_requantized(modules: list[torch.nn.Module], path: str) -> None:

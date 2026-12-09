@@ -16,8 +16,8 @@ DEFAULT_VLLM_MAX_LOGPROBS = DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS + 1
 TPU_FP8_QUANTIZATION = "fp8"
 
 # Every setting the sampler engine reads from the environment. The API server passes each one to sampler pods, so an
-# engine in the sampler's process and a vllm serve replica see the same values. VLLM_ARCHITECTURE_OVERRIDE depends on
-# the model, so worker_env sets it for each pod instead.
+# engine in the sampler's process and a vllm serve replica see the same values. VLLM_ARCHITECTURE_OVERRIDE and
+# OPEN_RL_SAMPLER_DTYPE depend on the model, so worker_env sets them for each pod instead.
 ENGINE_ENV = (
   "VLLM_GPU_MEMORY_UTILIZATION",
   "VLLM_MAX_MODEL_LEN",
@@ -71,8 +71,6 @@ def logprobs_engine_kwargs() -> dict[str, Any]:
       raise ValueError(f"VLLM_LOGPROBS_MODE must be one of {', '.join(LOGPROBS_MODES)}, got {mode!r}")
     kwargs["logprobs_mode"] = mode
   return kwargs
-  "OPEN_RL_SAMPLER_DTYPE",
-)
 
 
 def sampler_precision_engine_kwargs(is_lora: bool) -> dict[str, Any]:

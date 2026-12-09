@@ -96,6 +96,14 @@ class TPUWeightTransferExtensionTest(unittest.TestCase):
     engine.update_weights.side_effect = None
     worker.start_weight_update()
     worker.update_weights({"target_weights_path": "/ckpt"})
+    engine.finish_weight_update.side_effect = RuntimeError("finish boom")
+    with self.assertRaisesRegex(RuntimeError, "finish boom"):
+      worker.finish_weight_update()
+
+    # Failed finish_weight_update also clears the active flag so future reloads are not wedged.
+    engine.finish_weight_update.side_effect = None
+    worker.start_weight_update()
+    worker.update_weights({"target_weights_path": "/ckpt"})
     worker.finish_weight_update()
 
 
