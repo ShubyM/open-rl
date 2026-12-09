@@ -633,6 +633,8 @@ async def _extract_and_persist_model_metadata(
     print(f"[API_SERVER] weight sync {weight_sync} -> full: a TPU sampler reloads full checkpoints")
     weight_sync = "full"
   weight_sync_cfg = WeightSyncConfig(strategy=weight_sync)
+  if fine_tuning_type == "full" and settings.trainer_accel_prefs == "tpu" and settings.fft_cpu_offload:
+    raise ValueError("openrl.fft_cpu_offload=true is not supported on a TPU trainer")
   # Nothing parks an exclusive trainer, so it stays on the GPU.
   cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not settings.exclusive
   full_config = FFTConfig(seed=settings.fft_seed, cpu_offload=cpu_offload, weight_sync_strategy=weight_sync_cfg.strategy).model_dump()
@@ -1198,6 +1200,7 @@ async def create_model_from_state(req: CreateModelFromStateRequest, request: Req
     state_path=resolved_path,
     restore_optimizer=req.restore_optimizer,
     fine_tuning_type="full" if meta.fine_tuning_type == "full" else "lora",
+    full_config=meta.full_config if meta.fine_tuning_type == "full" else None,
   )
   req_id = await launch_worker_and_enqueue(command, start_sampler=meta.recipe == "rl") if worker_manager is not None else await enqueue(command)
   return {"request_id": req_id}
@@ -1386,7 +1389,13 @@ async def load_weights(req: LoadWeightsRequest, request: Request):
     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
   await bind_session(req.session_id, model_id)
-  command = commands.LoadWeights(request_id=new_request_id(), model_id=model_id, state_path=resolved_path, restore_optimizer=req.optimizer)
+  command = commands.LoadWeights(
+    request_id=new_request_id(),
+    model_id=model_id,
+    state_path=resolved_path,
+    restore_optimizer=req.optimizer,
+    full_config=meta.full_config if meta.fine_tuning_type == "full" else None,
+  )
   req_id = await launch_worker_and_enqueue(command, start_sampler=meta.recipe == "rl") if worker_manager is not None else await enqueue(command)
   return {"request_id": req_id}
 

@@ -11,6 +11,7 @@ from server import api_server
 from server.store import InMemoryStateStore, InMemoryStore
 from server.worker_manager import LocalWorkerManager
 from tests.test_session_lifecycle import RuntimeManager
+from training import commands
 
 
 class ApiServerTest(unittest.TestCase):
@@ -597,6 +598,65 @@ class ExclusiveMetadataTest(ApiServerTest):
     meta = self.create_fft()
     self.assertEqual(meta["weight_sync_config"]["strategy"], "delta")
     self.assertEqual(meta["full_config"]["weight_sync_strategy"], "delta")
+
+  def test_tpu_full_fine_tuning_rejects_cpu_offload(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}):
+      rejected = self.post(
+        "create_model",
+        {
+          "base_model": "m",
+          "user_metadata": {
+            "openrl.fine_tuning_type": "full",
+            "openrl.exclusive": "true",
+            "openrl.trainer_accel_prefs": "tpu",
+            "openrl.sampler_accel_prefs": "tpu",
+            "openrl.fft_cpu_offload": "true",
+          },
+        },
+      )
+    self.assertEqual(rejected.status_code, 400)
+    self.assertIn("openrl.fft_cpu_offload=true", rejected.json()["error"])
+
+    gpu_meta = self.create_fft(**{"openrl.fft_cpu_offload": "true"})
+    self.assertTrue(gpu_meta["full_config"]["cpu_offload"])
+
+  def test_tpu_fft_restore_commands_carry_resolved_full_config(self) -> None:
+    ckpt = {"is_lora": False, "base_model": "m"}
+    tpu_meta = {
+      "openrl.exclusive": "true",
+      "openrl.trainer_accel_prefs": "tpu",
+      "openrl.sampler_accel_prefs": "tpu",
+    }
+    enqueued: list[commands.Command] = []
+
+    async def capture(command: commands.Command, **_: object) -> str:
+      enqueued.append(command)
+      return command.request_id
+
+    with (
+      patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}),
+      patch.object(api_server, "checkpoint_info", return_value=ckpt),
+      patch.object(api_server, "launch_worker_and_enqueue", side_effect=capture),
+      patch.object(api_server, "enqueue", side_effect=capture),
+    ):
+      resp_create = self.post("create_model_from_state", {"state_path": "/tmp/ckpt", "user_metadata": tpu_meta})
+      self.assertEqual(resp_create.status_code, 200, resp_create.text)
+
+      resp_new_load = self.post(
+        "load_weights",
+        {"session_id": "sess-1", "model_seq_id": 0, "path": "/tmp/ckpt", "user_metadata": tpu_meta},
+      )
+      self.assertEqual(resp_new_load.status_code, 200, resp_new_load.text)
+
+      resp_existing_load = self.post("load_weights", {"model_id": "existing-model", "path": "/tmp/ckpt"})
+      self.assertEqual(resp_existing_load.status_code, 200, resp_existing_load.text)
+
+    self.assertIsInstance(enqueued[0], commands.CreateModelFromState)
+    self.assertEqual(enqueued[0].full_config, api_server.FFTConfig(cpu_offload=False, weight_sync_strategy="full"))
+    self.assertIsInstance(enqueued[1], commands.LoadWeights)
+    self.assertEqual(enqueued[1].full_config, api_server.FFTConfig(cpu_offload=False, weight_sync_strategy="full"))
+    self.assertIsInstance(enqueued[2], commands.LoadWeights)
+    self.assertIsNone(enqueued[2].full_config)
 
 
 class TrainerBackendTest(ApiServerTest):
