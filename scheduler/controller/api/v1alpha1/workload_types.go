@@ -55,24 +55,14 @@ const (
 // SingleDevice is one device with room for Memory. MultiDevice is Devices whole
 // devices on one node for a runtime that drives them as one distributed group
 // (tensor, context or data parallel); such a claim is exclusive and never
-// time-slice shared. SingleGPU and MultiGPU are deprecated aliases retained for
-// backward compatibility with existing Workload specs.
-// +kubebuilder:validation:Enum=SingleDevice;MultiDevice;SingleGPU;MultiGPU
+// time-slice shared.
+// +kubebuilder:validation:Enum=SingleDevice;MultiDevice
 type AcceleratorMode string
 
 const (
 	AcceleratorModeSingleDevice AcceleratorMode = "SingleDevice"
 	AcceleratorModeMultiDevice  AcceleratorMode = "MultiDevice"
-	// Deprecated: use AcceleratorModeSingleDevice.
-	AcceleratorModeSingleGPU AcceleratorMode = "SingleGPU"
-	// Deprecated: use AcceleratorModeMultiDevice.
-	AcceleratorModeMultiGPU AcceleratorMode = "MultiGPU"
 )
-
-// IsMulti reports whether the mode requests multiple devices on one node.
-func (m AcceleratorMode) IsMulti() bool {
-	return m == AcceleratorModeMultiDevice || m == AcceleratorModeMultiGPU
-}
 
 // AcceleratorType is the kind of device a workload runs on, and a workload
 // lands only on nodes of its type. A GPU workload gets a DRA claim; a TPU
@@ -87,8 +77,8 @@ const (
 
 // AcceleratorSpec is the estimator's accelerator requirement: a claim shape
 // the process can actually drive, so placement never guesses a count.
-// +kubebuilder:validation:XValidation:rule="!(self.mode in ['MultiDevice', 'MultiGPU']) || (has(self.devices) && self.devices >= 2)",message="MultiDevice needs devices >= 2"
-// +kubebuilder:validation:XValidation:rule="self.mode in ['MultiDevice', 'MultiGPU'] || !has(self.devices)",message="devices is only for MultiDevice"
+// +kubebuilder:validation:XValidation:rule="self.mode != 'MultiDevice' || (has(self.devices) && self.devices >= 2)",message="MultiDevice needs devices >= 2"
+// +kubebuilder:validation:XValidation:rule="self.mode == 'MultiDevice' || !has(self.devices)",message="devices is only for MultiDevice"
 type AcceleratorSpec struct {
 	// Type is the kind of device: GPU or TPU.
 	// +kubebuilder:default=GPU

@@ -99,8 +99,6 @@ spec:
                     enum:
                     - SingleDevice
                     - MultiDevice
-                    - SingleGPU
-                    - MultiGPU
                     type: string
                   type:
                     default: GPU
@@ -114,10 +112,10 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: MultiDevice needs devices >= 2
-                  rule: '!(self.mode in [''MultiDevice'', ''MultiGPU'']) || (has(self.devices)
-                    && self.devices >= 2)'
+                  rule: self.mode != 'MultiDevice' || (has(self.devices) && self.devices
+                    >= 2)
                 - message: devices is only for MultiDevice
-                  rule: self.mode in ['MultiDevice', 'MultiGPU'] || !has(self.devices)
+                  rule: self.mode == 'MultiDevice' || !has(self.devices)
               exclusive:
                 default: true
                 description: |-

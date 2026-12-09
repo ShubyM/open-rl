@@ -67,25 +67,7 @@ func TestCRDDefaultsAcceleratorModeToSingleDevice(t *testing.T) {
 	if field["default"] != string(AcceleratorModeSingleDevice) {
 		t.Errorf("default = %v, want SingleDevice", field["default"])
 	}
-	if want := []any{"SingleDevice", "MultiDevice", "SingleGPU", "MultiGPU"}; !reflect.DeepEqual(field["enum"], want) {
+	if want := []any{"SingleDevice", "MultiDevice"}; !reflect.DeepEqual(field["enum"], want) {
 		t.Errorf("enum = %v, want %v", field["enum"], want)
-	}
-}
-
-func TestAcceleratorModeIsMulti(t *testing.T) {
-	cases := []struct {
-		mode AcceleratorMode
-		want bool
-	}{
-		{"", false},
-		{AcceleratorModeSingleDevice, false},
-		{AcceleratorModeSingleGPU, false},
-		{AcceleratorModeMultiDevice, true},
-		{AcceleratorModeMultiGPU, true},
-	}
-	for _, tc := range cases {
-		if got := tc.mode.IsMulti(); got != tc.want {
-			t.Errorf("AcceleratorMode(%q).IsMulti() = %v, want %v", tc.mode, got, tc.want)
-		}
 	}
 }

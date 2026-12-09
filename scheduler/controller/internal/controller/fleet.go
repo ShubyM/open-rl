@@ -408,7 +408,7 @@ func requestFrom(worker *openrlv1alpha1.Workload) placement.Request {
 		MaxDevices:       1,
 		HostRequestBytes: hostRequestBytes(worker),
 	}
-	if spec.Accelerator.Mode.IsMulti() {
+	if spec.Accelerator.Mode == openrlv1alpha1.AcceleratorModeMultiDevice {
 		// A multi-device group drives exactly the devices it asked for, and it
 		// never parks: the claim is exclusive whatever the spec says.
 		request.Devices = int(spec.Accelerator.Devices)
