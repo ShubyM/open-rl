@@ -323,7 +323,7 @@ spec:
 ```
 
 Every shipped runtime drives exactly one device, which is what the default
-`accelerator.mode: SingleGPU` says: one device with room for `memory`, and
+`accelerator.mode: SingleDevice` says: one device with room for `memory`, and
 no device count to guess. A runtime that can drive a wider claim gets a
 new mode carrying its own count field (section 12), an addition rather
 than a change. `workerContainerName`

@@ -148,7 +148,7 @@ func validateExclusiveQueue(worker *openrlv1alpha1.Workload) error {
 	return nil
 }
 
-// placeExclusive places a non-shareable workload (exclusive or MultiGPU) via a
+// placeExclusive places a non-shareable workload (exclusive or MultiDevice) via a
 // GA DRA ResourceClaimTemplate and a plain Pod (with optional queue / PodGroup
 // metadata). Core Kubernetes creates and garbage-collects the Pod-owned
 // ResourceClaim, and Kueue DRA accounts templates natively.

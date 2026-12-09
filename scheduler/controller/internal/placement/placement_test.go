@@ -377,10 +377,10 @@ func TestDefaultStrategyIsBinPack(t *testing.T) {
 	}
 }
 
-// A MultiGPU request is an exact group: the count is the request's, not the
+// A MultiDevice request is an exact group: the count is the request's, not the
 // memory's, each device must hold the per-device peak, and only sizes some
 // node offers that many of can serve it. Memory division never applies.
-func TestMultiGPURequestsCompileToExactCountTiers(t *testing.T) {
+func TestMultiDeviceRequestsCompileToExactCountTiers(t *testing.T) {
 	fleet := NewFleet()
 	fleet.Nodes["l4"] = l4Node("l4", "trainer")
 	fleet.Nodes["h100"] = bigNode("h100", 8, 80, "trainer")

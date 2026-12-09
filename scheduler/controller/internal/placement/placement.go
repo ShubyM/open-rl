@@ -223,7 +223,7 @@ type Request struct {
 	// see but the process won't use.
 	MaxDevices int
 	// Devices is an exact device count on one node, for a runtime that drives
-	// them as one group (a MultiGPU claim); Memory is then the peak per
+	// them as one group (a MultiDevice claim); Memory is then the peak per
 	// device. Zero means the memory-sized single-device shape.
 	Devices int
 	// HostRequestBytes is the pod template's memory request: what this

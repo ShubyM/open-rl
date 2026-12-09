@@ -1330,12 +1330,13 @@ func TestRoleLabelFalseDeniesTheRole(t *testing.T) {
 	}
 }
 
-// A MultiGPU workload is never shareable, so it uses a ResourceClaimTemplate
-// for exactly its device count (even with exclusive: false) and creates zero
-// ClaimLedgers. One that no node can hold says so rather than cutting a template.
-func TestMultiGPUWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
+// A MultiDevice workload is never shareable, so it uses a
+// ResourceClaimTemplate for exactly its device count (even with
+// exclusive: false) and creates zero ClaimLedgers. One that no node can hold
+// says so rather than cutting a template.
+func TestMultiDeviceWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
 	pair := worker("tp2", "model-a", openrlv1alpha1.RoleTrainer, "24Gi")
-	pair.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: openrlv1alpha1.AcceleratorModeMultiGPU, Devices: 2, Memory: resource.MustParse("24Gi")}
+	pair.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: openrlv1alpha1.AcceleratorModeMultiDevice, Devices: 2, Memory: resource.MustParse("24Gi")}
 	r := newReconciler(t, append(enabledNode(), pair)...)
 
 	runReconcile(t, r, "tp2")
@@ -1364,12 +1365,12 @@ func TestMultiGPUWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(ledgers.Items) != 0 {
-		t.Fatalf("ledgers = %d, want 0 for MultiGPU template workload", len(ledgers.Items))
+		t.Fatalf("ledgers = %d, want 0 for MultiDevice template workload", len(ledgers.Items))
 	}
 
 	// Four devices on a two-device node: never, and the reason names the shape.
 	quad := worker("tp4", "model-b", openrlv1alpha1.RoleTrainer, "24Gi")
-	quad.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: openrlv1alpha1.AcceleratorModeMultiGPU, Devices: 4, Memory: resource.MustParse("24Gi")}
+	quad.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: openrlv1alpha1.AcceleratorModeMultiDevice, Devices: 4, Memory: resource.MustParse("24Gi")}
 	if err := r.Create(context.Background(), quad); err != nil {
 		t.Fatalf("create tp4: %v", err)
 	}
