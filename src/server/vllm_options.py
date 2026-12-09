@@ -41,6 +41,8 @@ def vllm_max_logprobs() -> int:
   """
   raw = os.getenv("VLLM_MAX_LOGPROBS")
   if not raw:
+    # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4314): Remove the TPU-specific
+    # `0` default once vllm-torchtpu avoids per-step top-K overhead when `logprobs=0`.
     return 0 if on_tpu_platform() else DEFAULT_VLLM_MAX_LOGPROBS
   value = int(raw)
   if value < -1:
