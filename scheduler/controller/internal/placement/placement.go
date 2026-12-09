@@ -70,6 +70,11 @@ type Node struct {
 	// Selector is the node labels a pod must select to land on this pool's
 	// hardware shape. Set for pools placed without a claim.
 	Selector map[string]string
+	// WholeNode marks a pool whose hardware is granted only as a whole node
+	// (GKE's TPU device plugin). A MultiDevice request (Request.Devices > 0)
+	// therefore fits only when DeviceCount matches Request.Devices exactly,
+	// rather than merely being at least Request.Devices.
+	WholeNode bool
 	// KueueManaged marks nodes reserved for a Kueue ResourceFlavor
 	// (openrl.io/kueue=true). Non-queued workloads (including shared FFT)
 	// never place onto these nodes so unmanaged pods cannot cause quota
@@ -261,8 +266,9 @@ func (r Request) DevicesOn(n *Node) int {
 		return 0
 	}
 	if r.Devices > 0 {
-		// An exact group: every device must hold the per-device peak.
-		if n.DeviceCount < r.Devices || n.DeviceMemoryBytes < r.Memory {
+		// An exact group: every device must hold the per-device peak. A
+		// whole-node pool cannot hand out a subset of its devices.
+		if n.DeviceCount < r.Devices || n.DeviceMemoryBytes < r.Memory || (n.WholeNode && n.DeviceCount != r.Devices) {
 			return 0
 		}
 		return r.Devices
@@ -418,8 +424,13 @@ func Explain(req Request, fleet *Fleet, detail string) string {
 			}
 		}
 		if req.Devices > 0 {
-			reason = fmt.Sprintf("NoCapacity: needs %d device(s) of %dGi on one node; largest pool offers %s",
-				req.Devices, CeilGiB(req.Memory), biggest.Describe())
+			if allWholeNode(pools) {
+				reason = fmt.Sprintf("NoCapacity: needs a node with exactly %d device(s) of %dGi; largest pool offers %s",
+					req.Devices, CeilGiB(req.Memory), biggest.Describe())
+			} else {
+				reason = fmt.Sprintf("NoCapacity: needs %d device(s) of %dGi on one node; largest pool offers %s",
+					req.Devices, CeilGiB(req.Memory), biggest.Describe())
+			}
 		} else {
 			reason = fmt.Sprintf("NoCapacity: needs %dGi across at most %d device(s); largest pool offers %s",
 				CeilGiB(req.Memory), req.widest(), biggest.Describe())
@@ -433,4 +444,16 @@ func Explain(req Request, fleet *Fleet, detail string) string {
 		reason = reason[:1024]
 	}
 	return reason
+}
+
+func allWholeNode(pools []*Node) bool {
+	if len(pools) == 0 {
+		return false
+	}
+	for _, node := range pools {
+		if !node.WholeNode {
+			return false
+		}
+	}
+	return true
 }

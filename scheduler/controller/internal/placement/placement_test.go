@@ -412,6 +412,41 @@ func TestMultiDeviceRequestsCompileToExactCountTiers(t *testing.T) {
 	}
 }
 
+// A whole-node pool cannot hand out a subset of its devices: MultiDevice
+// requires an exact device count, while SingleDevice (Devices == 0) still fits
+// any whole-node pool with enough per-device memory.
+func TestWholeNodeRequiresExactCountForMultiDevice(t *testing.T) {
+	wide := bigNode("tpu-8", 8, 32, "trainer")
+	wide.Type = "TPU"
+	wide.Product = "tpu-v6e-slice"
+	wide.WholeNode = true
+
+	exact := bigNode("tpu-4", 4, 32, "trainer")
+	exact.Type = "TPU"
+	exact.Product = "tpu-v6e-slice"
+	exact.WholeNode = true
+
+	single := Request{Type: "TPU", Role: "trainer", WorkerID: "s1", Memory: gib(24)}
+	if got := single.DevicesOn(wide); got != 1 {
+		t.Errorf("SingleDevice DevicesOn(wide) = %d, want 1", got)
+	}
+
+	four := Request{Type: "TPU", Role: "trainer", WorkerID: "mc4", Memory: gib(24), Devices: 4, MaxDevices: 4}
+	if got := four.DevicesOn(wide); got != 0 {
+		t.Errorf("MultiDevice(4) DevicesOn(wide) = %d, want 0", got)
+	}
+	if got := four.DevicesOn(exact); got != 4 {
+		t.Errorf("MultiDevice(4) DevicesOn(exact) = %d, want 4", got)
+	}
+
+	fleet := NewFleet()
+	fleet.Nodes["tpu-8"] = wide
+	reason := Explain(four, fleet, "")
+	if !strings.Contains(reason, "NoCapacity: needs a node with exactly 4 device(s) of 24Gi") || !strings.Contains(reason, "32Gi x 8 tpu-v6e-slice") {
+		t.Errorf("Explain = %q, want NoCapacity with exact count and largest pool description", reason)
+	}
+}
+
 // typed tags a pool with its driver's accelerator type.
 func typed(n *Node, accelType string) *Node {
 	n.Type = accelType
