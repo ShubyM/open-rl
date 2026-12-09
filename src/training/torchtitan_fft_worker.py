@@ -1,9 +1,11 @@
-"""Full fine-tuning on torchtitan's model and parallelism, driven by OpenRL's requests.
+"""Full fine-tuning on torchtitan's model and parallelism, driven by OpenRL.
 
-torchtitan (google-pytorch fork) supplies the Qwen3 model, the conversion to and from Hugging Face weight names, the
-sharding over the chips of a TPU node, splash attention, optional per-block compilation, and the sharded load of the
-weights. OpenRL keeps the request loop, the batching into passes, the loss, the optimizer step and the Hugging Face
-checkpoint the sampler reloads. torchtitan's own trainer, dataloader, optimizer and loss are not used.
+torchtitan (google-pytorch fork) supplies the Qwen3 model, conversion to and
+from Hugging Face weight names, sharding over the chips of a TPU node, splash
+attention, optional per-block compilation, and sharded weight loading. OpenRL
+keeps the request loop, batching into passes, loss, optimizer step, and the
+Hugging Face checkpoint the sampler reloads. torchtitan's own trainer,
+dataloader, optimizer, and loss are not used.
 """
 
 import json
@@ -30,19 +32,20 @@ from training.trainer_worker import chunk_target_logprobs
 QWEN3_FLAVORS = {(1024, 28): "0.6B", (2048, 28): "1.7B", (2560, 36): "4B", (4096, 36): "8B", (5120, 40): "14B", (5120, 64): "32B"}
 # Positions the rotary cache covers; a pass wider than this is refused.
 MAX_POSITIONS = 8192
-# torchtitan wraps each checkpointed block, which adds this level to its parameter names.
+# torchtitan wraps each checkpointed block, adding this segment to param names.
 CHECKPOINT_WRAPPER = "._checkpoint_wrapped_module"
-# bf16 weights, as in the existing TPU trainer. torchtitan's default, float32 weights cast to bf16 when a pass
-# gathers them, does not fit Qwen3-8B with its optimizer state on 4 v6e chips.
+# bf16 weights, as in the existing TPU trainer. torchtitan's default (float32
+# weights cast to bf16 when gathered) does not fit Qwen3-8B with optimizer
+# state on 4 v6e chips.
 WEIGHT_DTYPE = "bfloat16"
-# Config and tokenizer files fetched on rank 0 before validating the model flavor, so an unsupported model fails
-# before downloading multi-GB weights.
+# Config and tokenizer files fetched on rank 0 before validating the model
+# flavor, so an unsupported model fails before downloading multi-GB weights.
 METADATA_PATTERNS = ["*.json", "*.txt", "*.jinja"]
 WEIGHT_PATTERNS = ["*.safetensors", *METADATA_PATTERNS]
 
 
 def qwen3_flavor(hf_config: Any, path: str) -> str:
-  """Resolve a Hugging Face config to a dense Qwen3 flavor in torchtitan's registry."""
+  """Resolve a Hugging Face config to a dense Qwen3 flavor in torchtitan."""
   flavor = QWEN3_FLAVORS.get((hf_config.hidden_size, hf_config.num_hidden_layers)) if hf_config.model_type == "qwen3" else None
   if flavor is None:
     raise ValueError(f"The torchtitan trainer supports dense Qwen3 ({', '.join(QWEN3_FLAVORS.values())}) only, not {path}")
@@ -55,10 +58,11 @@ def split_fused_qkv(
   num_key_value_heads: int,
   head_dim: int,
 ) -> dict[str, torch.Tensor]:
-  """Split torchtitan's fused `qkv_linear.wqkv.{weight,bias}` tensors into separate `wq`/`wk`/`wv` entries.
+  """Split fused `qkv_linear.wqkv.{weight,bias}` tensors into `wq`/`wk`/`wv`.
 
-  Matches `FusedQKVLinear._split_qkv_on_save` on CPU so rank 0 can split each gathered weight without holding all
-  layers' replicated DTensors in HBM at once. Non-fused entries pass through unchanged.
+  Matches `FusedQKVLinear._split_qkv_on_save` on CPU so rank 0 can split each
+  gathered weight without holding all layers' replicated DTensors in HBM at
+  once. Non-fused entries pass through unchanged.
   """
   heads_per_kv = num_attention_heads // num_key_value_heads
   r_dim = heads_per_kv + 2
@@ -81,10 +85,11 @@ def split_fused_qkv(
 
 
 class RowAttention(torch.nn.Module):
-  """Dense attention on the folded token stream, masked to stay inside each sequence.
+  """Dense attention on the folded token stream, masked per sequence.
 
-  SplashAttention falls back to it when its kernel cannot take the stream length (or on CPU). The mask comes from
-  sequence ids, so no shape depends on the data.
+  SplashAttention falls back to it when its kernel cannot take the stream
+  length (or on CPU). The mask comes from sequence ids, so no shape depends
+  on the data.
   """
 
   def forward(self, q, k, v, *, scale=None, enable_gqa=False, is_causal=True, attention_masks=None, positions=None, segment_ids=None, **kwargs):
@@ -102,13 +107,13 @@ class RowAttention(torch.nn.Module):
 
 
 class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
-  """Full fine-tuning of torchtitan's Qwen3, sharded over every rank by torchtitan's parallelize path.
+  """Full fine-tuning of torchtitan's Qwen3, sharded over every rank.
 
   Every rank runs every request. It writes full checkpoints only.
   """
 
   backward_runs_collectives = True
-  # Each pass gathers the parameters, so every rank runs the same padded shapes.
+  # Each pass gathers parameters, so every rank runs the same padded shapes.
   aligned_shapes = True
 
   def __init__(self):
@@ -123,11 +128,12 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     self.training = TrainingConfig(
       max_context_length=MAX_POSITIONS, dtype=WEIGHT_DTYPE, mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
     )
-    # Per-block compilation helped only small passes and used the most chip memory, so it is opt-in.
+    # Per-block compilation helped only small passes and used the most chip
+    # memory, so it is opt-in.
     self.compile_config = CompileConfig(enable=os.getenv("OPEN_RL_TORCHTITAN_COMPILE", "0") == "1", backend="tpu", components=["model"])
     self.parallel_dims = ParallelDims.from_config(self.parallelism, world_size())
 
-  # -- ranks -------------------------------------------------------------------------
+  # -- ranks -----------------------------------------------------------------
 
   def shard_rank(self) -> int:
     return rank()
@@ -151,18 +157,21 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     return gathered
 
   def loss_scale(self) -> float:
-    """torchtitan's sharding sums gradients over ranks, so the summed loss needs no factor."""
+    """torchtitan sums gradients over ranks, so the summed loss needs no factor."""
     return 1.0
 
-  # -- model -------------------------------------------------------------------------
+  # -- model -----------------------------------------------------------------
 
   def check_full_weight_sync(self) -> None:
-    # A sparse delta is in checkpoint coordinates, which a rank's shard does not hold.
+    # A sparse delta uses checkpoint coordinates, which a shard does not hold.
     if self.weight_sync_cfg.strategy == "delta":
       raise ValueError("The torchtitan trainer needs openrl.weight_sync=full")
 
   def load_base_model(self, base_model_name: str) -> None:
-    """Load tokenizer and model from a rank-0-populated cache folder so ranks never download concurrently."""
+    """Load tokenizer and model from a rank-0-populated cache folder.
+
+    Only rank 0 downloads into the shared cache so ranks never race on it.
+    """
     if self.model is not None and self.base_model_name == base_model_name:
       print(f"Full fine-tuning model {base_model_name} already loaded.")
       return
@@ -176,10 +185,11 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     print("Successfully loaded full fine-tuning model.")
 
   def _load_causal_lm(self, path: str, metadata_folder: str | None = None) -> torch.nn.Module:
-    """torchtitan's own load: an empty model, sharded, placed on the device, then filled shard by shard.
+    """Load via torchtitan: meta model, sharded, placed, then filled per shard.
 
-    Its checkpoint manager reads each rank's shard of every parameter from the Hugging Face safetensors, so no rank
-    holds the whole model in host memory. The manager is used for this load only.
+    Its checkpoint manager reads each rank's shard of every parameter from the
+    Hugging Face safetensors, so no rank holds the whole model in host memory.
+    The manager is used for this load only.
     """
     from torchtitan.components.checkpointer import CheckpointManager
     from torchtitan.distributed.activation_checkpoint import FullAC
@@ -207,11 +217,13 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
 
     with torch.device("meta"), set_default_dtype(getattr(torch, WEIGHT_DTYPE)):
       model = spec.model.build()
-    # torchtitan's default attention loses track of the rows when a checkpointed block runs again in backward, and
-    # gave a wrong bf16 gradient. SplashAttention masks by sequence from the positions alone.
+    # torchtitan's default attention loses track of the rows when a
+    # checkpointed block runs again in backward, giving a wrong bf16 gradient.
+    # SplashAttention masks by sequence from the positions alone.
     for layer in model.layers.values():
       layer.attention.inner_attention = SplashAttention(is_causal=True, original_module=RowAttention(), auto_block_size=True)
-    # The forward returns final hidden states; compute_target_logprobs runs the head in chunks.
+    # Forward returns final hidden states; compute_target_logprobs runs the
+    # head in chunks.
     model._skip_lm_head = True
     model = parallelize_qwen3(
       model,
@@ -223,12 +235,12 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
       dump_folder=os.path.join(os.getenv("OPEN_RL_TMP_DIR", "/tmp/open-rl"), "torchtitan"),
     )
     model.to_empty(device=self.device)
-    # init_states re-ties a tied head by assigning the head's weight, which fails once the weight is sharded; the
-    # worker ties the two sharded parameters itself.
+    # init_states re-ties a tied head by assigning the head's weight, which
+    # fails once the weight is sharded; the worker ties the shards itself.
     model.enable_weight_tying = False
     with torch.no_grad():
-      # The rotary cache is computed on the host and moved: computed on the TPU its cos and sin values are off by
-      # up to 5e-4.
+      # The rotary cache is computed on the host and moved: computed on the
+      # TPU its cos and sin values are off by up to 5e-4.
       model.init_states(buffer_device=torch.device("cpu"))
     for module in model.modules():
       for name, buffer in module._buffers.items():
@@ -261,13 +273,16 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     return model
 
   def tie_head(self, model: torch.nn.Module) -> None:
-    """Sharding splits a tied weight into two parameters; point the embedding back at the head's shard."""
+    """Point a sharded tied embedding back at the head's weight shard."""
     if model.enable_weight_tying:
       model.tok_embeddings._parameters["weight"] = model.lm_head._parameters["weight"]
 
   def snapshot(self, name: str, allow_patterns: list[str] | None = None) -> str:
-    """Resolve `name` to a local cache folder. Rank 0 downloads and broadcasts the path so other ranks never race on
-    a shared network cache (which fails with stale file handles)."""
+    """Resolve `name` to a local cache folder via rank 0.
+
+    Rank 0 downloads and broadcasts the path so other ranks never race on a
+    shared network cache (which fails with stale file handles).
+    """
     if os.path.isdir(name):
       return name
     patterns = WEIGHT_PATTERNS if allow_patterns is None else allow_patterns
@@ -297,7 +312,7 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     self.total_model_elements = sum(p.numel() for p in self.model.parameters())
     self.model.train()
 
-  # -- passes ------------------------------------------------------------------------
+  # -- passes ----------------------------------------------------------------
 
   def head_logprobs(self, hidden: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     return chunk_target_logprobs(self.model.lm_head, None, hidden, targets)
@@ -307,8 +322,9 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
   ) -> torch.Tensor:
     """Selected target logprobs with shape [rows, target width].
 
-    torchtitan takes the rows folded into one token stream, with positions that restart on every row. It has no
-    padding mask: rows are padded on the right, and causal attention keeps real tokens from seeing the padding.
+    torchtitan takes the rows folded into one token stream, with positions
+    that restart on every row. It has no padding mask: rows are padded on the
+    right, and causal attention keeps real tokens from seeing the padding.
     """
     from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
@@ -323,14 +339,15 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     hidden = hidden.reshape(rows, width, -1)[:, :target_len].reshape(rows * target_len, -1)
     targets = target_token_ids.reshape(-1)
     size = self.LOGPROB_CHUNK_TOKENS
-    # The head runs on a chunk at a time, recomputed in backward, so the full [tokens x vocab] logits are never held.
+    # Run the head one chunk at a time, recomputed in backward, so full
+    # [tokens x vocab] logits are never materialized.
     chunks = [
       checkpoint(self.head_logprobs, hidden[start : start + size], targets[start : start + size], use_reentrant=False)
       for start in range(0, hidden.shape[0], size)
     ]
     return torch.cat(chunks).reshape(rows, target_len)
 
-  # -- checkpoints -------------------------------------------------------------------
+  # -- checkpoints -----------------------------------------------------------
 
   def save_state(self, model_id: str, state_path: str, include_optimizer: bool = False, kind: str = "state") -> dict[str, Any]:
     assert self.model is not None, "Model must be loaded first."
@@ -339,7 +356,8 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     try:
       state = {}
       for name, param in self.model.named_parameters():
-        # Gathering is a collective, so every rank joins; only the primary keeps the result, in the sampler's dtype.
+        # Gathering is a collective, so every rank joins; only the primary
+        # keeps the result, cast to the sampler's dtype.
         full = param.full_tensor() if isinstance(param, DTensor) else param
         if is_primary():
           state[name.replace(CHECKPOINT_WRAPPER, "")] = full.detach().to(device="cpu", dtype=model_dtype(self.device), copy=True)
@@ -348,12 +366,13 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
       if is_primary():
         self.write_hf_checkpoint(model_id, state_path, kind, state)
     finally:
-      # A rank's next request may read the checkpoint, so every rank waits for the write, even a failed one.
+      # A rank's next request may read the checkpoint, so every rank waits
+      # for the write, even a failed one.
       barrier()
     return {"path": state_path}
 
   def write_hf_checkpoint(self, model_id: str, state_path: str, kind: str, state: dict[str, torch.Tensor]) -> None:
-    """Write the model as a Hugging Face checkpoint: weights under Hugging Face names, config, tokenizer, metadata."""
+    """Write a Hugging Face checkpoint (weights, config, tokenizer, metadata)."""
     os.makedirs(state_path, exist_ok=True)
     split_state = split_fused_qkv(
       state,
@@ -362,7 +381,7 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
       self.hf_config.head_dim,
     )
     hf_state = self.adapter.to_hf(split_state)
-    # A tied weight is listed once, under either name; Hugging Face keeps it under the embedding.
+    # A tied weight appears once under either name; HF stores it on embed_tokens.
     if self.hf_config.tie_word_embeddings:
       hf_state["model.embed_tokens.weight"] = (
         split_state["tok_embeddings.weight"] if "tok_embeddings.weight" in split_state else split_state["lm_head.weight"]
