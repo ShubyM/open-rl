@@ -161,8 +161,13 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 			pool = tpuPool(node, r.TPUMemory)
 		}
 		if pool == nil {
-			logger.Info("node is enabled but has no TPU chips and no ResourceSlice from the GPU driver; skipping it for placement",
-				"node", node.Name, "gpuDriver", r.DeviceDriver)
+			if chips := node.Status.Allocatable[TPUResource]; chips.Sign() > 0 {
+				logger.Info("skipping multi-host TPU slice node for single-pod placement",
+					"node", node.Name, "topology", node.Labels[NodeLabelTPUTopology], "chips", chips.Value())
+			} else {
+				logger.Info("node is enabled but has no TPU chips and no ResourceSlice from the GPU driver; skipping it for placement",
+					"node", node.Name, "gpuDriver", r.DeviceDriver)
+			}
 			continue
 		}
 		// No role labels means both roles. A label set to "false" denies

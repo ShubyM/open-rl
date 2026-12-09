@@ -378,8 +378,8 @@ func TestMultiChipTPUWorkerRequiresExactChipCount(t *testing.T) {
 	if pod := getPod(t, r8, "orw-mc4"); pod != nil {
 		t.Errorf("mc4 created a pod on an 8-chip node: %+v", pod.Spec.NodeSelector)
 	}
-	if status := getWorker(t, r8, "mc4").Status; status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(status.Reason, "NoCapacity") || !strings.Contains(status.Reason, "exactly 4 chips") {
-		t.Errorf("mc4 status = %+v, want Pending with NoCapacity mentioning exactly 4 chips", status)
+	if status := getWorker(t, r8, "mc4").Status; status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(status.Reason, "NoCapacity") || !strings.Contains(status.Reason, "exactly 4 device(s)") || !strings.Contains(status.Reason, "32Gi x 8 tpu-v6e-slice") {
+		t.Errorf("mc4 status = %+v, want Pending with NoCapacity mentioning exactly 4 device(s) and 32Gi x 8 tpu-v6e-slice", status)
 	}
 
 	// Fleet with both 4-chip and 8-chip nodes places 4-chip on 4-chip and 8-chip on 8-chip.
@@ -413,5 +413,70 @@ func TestMultiChipTPUWorkerRequiresExactChipCount(t *testing.T) {
 	}
 	if got := pod8.Spec.NodeSelector[NodeLabelTPUTopology]; got != "2x4" {
 		t.Errorf("mc8-ok topology = %q, want 2x4", got)
+	}
+}
+
+// A multi-host TPU slice node (e.g. a 2-host 2x4 slice where each node has 4
+// allocatable chips) is skipped by single-pod placement so a 4-chip pod never
+// lands on half of a multi-host slice.
+func TestMultiHostTPUNodeSkippedForSinglePodPlacement(t *testing.T) {
+	multiWorker := func(name string, devices int32, mem string) *openrlv1alpha1.Workload {
+		w := tpuWorker(name, "model-mh")
+		w.Spec.Accelerator.Mode = openrlv1alpha1.AcceleratorModeMultiDevice
+		w.Spec.Accelerator.Devices = devices
+		w.Spec.Accelerator.Memory = resource.MustParse(mem)
+		return w
+	}
+
+	// Only a 2-host 2x4 slice (4 allocatable chips on this host): ignored.
+	rOnly := newReconciler(t, append(tpuNodeOf("tpu-mh", "tpu-v6e-slice", "2x4", 4), multiWorker("mc4", 4, "24Gi"), tpuWorker("s1", "model-s1"))...)
+	runReconcile(t, rOnly, "mc4")
+	runReconcile(t, rOnly, "s1")
+	if pod := getPod(t, rOnly, "orw-mc4"); pod != nil {
+		t.Errorf("mc4 created a pod on a multi-host TPU slice node: %+v", pod.Spec.NodeSelector)
+	}
+	if pod := getPod(t, rOnly, "orw-s1"); pod != nil {
+		t.Errorf("s1 created a pod on a multi-host TPU slice node: %+v", pod.Spec.NodeSelector)
+	}
+	if status := getWorker(t, rOnly, "mc4").Status; status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(status.Reason, "no enabled node has TPU devices") {
+		t.Errorf("mc4 status = %+v, want Pending with no enabled TPU node", status)
+	}
+
+	// With both a multi-host 2x4 (4 chips/host) and a single-host 2x2 (4 chips),
+	// a 4-chip workload places on the single-host 2x2 shape.
+	mixed := append(tpuNodeOf("tpu-mh", "tpu-v6e-slice", "2x4", 4), tpuNodeOf("tpu-sh", "tpu-v6e-slice", "2x2", 4)...)
+	rMixed := newReconciler(t, append(mixed, multiWorker("mc4-sh", 4, "24Gi"))...)
+	runReconcile(t, rMixed, "mc4-sh")
+	pod := getPod(t, rMixed, "orw-mc4-sh")
+	if pod == nil {
+		t.Fatal("mc4-sh did not create a pod on the single-host 2x2 node")
+	}
+	if got := pod.Spec.NodeSelector[NodeLabelTPUTopology]; got != "2x2" {
+		t.Errorf("mc4-sh topology = %q, want 2x2", got)
+	}
+}
+
+func TestTPUTopologyChips(t *testing.T) {
+	for _, tc := range []struct {
+		topology string
+		want     int
+		ok       bool
+	}{
+		{"1x1", 1, true},
+		{"2x2", 4, true},
+		{"2x4", 8, true},
+		{"2x2x1", 4, true},
+		{"2x2x2", 8, true},
+		{"4x4x4", 64, true},
+		{"", 0, false},
+		{"4", 0, false},
+		{"2x0", 0, false},
+		{"2x-2", 0, false},
+		{"bad", 0, false},
+	} {
+		got, ok := tpuTopologyChips(tc.topology)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("tpuTopologyChips(%q) = (%d, %v), want (%d, %v)", tc.topology, got, ok, tc.want, tc.ok)
+		}
 	}
 }
