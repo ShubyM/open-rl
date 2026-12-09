@@ -19,10 +19,10 @@ from huggingface_hub import snapshot_download
 from safetensors.torch import save_file
 from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint
-from transformers import AutoConfig, GenerationConfig
+from transformers import AutoConfig, AutoTokenizer, GenerationConfig
 
 from training.device import model_dtype
-from training.distributed import barrier, is_primary, rank, world_size
+from training.distributed import barrier, broadcast_object, is_primary, rank, world_size
 from training.fft_trainer_worker import ENABLE_GRADIENT_CHECKPOINTING, FFTTrainingWorker
 from training.trainer_worker import chunk_target_logprobs
 
@@ -35,6 +35,10 @@ CHECKPOINT_WRAPPER = "._checkpoint_wrapped_module"
 # bf16 weights, as in the existing TPU trainer. torchtitan's default, float32 weights cast to bf16 when a pass
 # gathers them, does not fit Qwen3-8B with its optimizer state on 4 v6e chips.
 WEIGHT_DTYPE = "bfloat16"
+# Config and tokenizer files fetched on rank 0 before validating the model flavor, so an unsupported model fails
+# before downloading multi-GB weights.
+METADATA_PATTERNS = ["*.json", "*.txt", "*.jinja"]
+WEIGHT_PATTERNS = ["*.safetensors", *METADATA_PATTERNS]
 
 
 def qwen3_flavor(hf_config: Any, path: str) -> str:
@@ -157,7 +161,21 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     if self.weight_sync_cfg.strategy == "delta":
       raise ValueError("The torchtitan trainer needs openrl.weight_sync=full")
 
-  def _load_causal_lm(self, path: str) -> torch.nn.Module:
+  def load_base_model(self, base_model_name: str) -> None:
+    """Load tokenizer and model from a rank-0-populated cache folder so ranks never download concurrently."""
+    if self.model is not None and self.base_model_name == base_model_name:
+      print(f"Full fine-tuning model {base_model_name} already loaded.")
+      return
+
+    self.check_full_weight_sync()
+    print(f"Loading full fine-tuning model {base_model_name} on {self.device}...")
+    self.base_model_name = base_model_name
+    metadata_folder = self.snapshot(base_model_name, allow_patterns=METADATA_PATTERNS)
+    self.tokenizer = AutoTokenizer.from_pretrained(metadata_folder)
+    self.model = self._load_causal_lm(base_model_name, metadata_folder=metadata_folder)
+    print("Successfully loaded full fine-tuning model.")
+
+  def _load_causal_lm(self, path: str, metadata_folder: str | None = None) -> torch.nn.Module:
     """torchtitan's own load: an empty model, sharded, placed on the device, then filled shard by shard.
 
     Its checkpoint manager reads each rank's shard of every parameter from the Hugging Face safetensors, so no rank
@@ -172,9 +190,10 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
 
     self.check_full_weight_sync()
     started = time.perf_counter()
-    self.hf_config = AutoConfig.from_pretrained(path)
+    meta_folder = metadata_folder or self.snapshot(path, allow_patterns=METADATA_PATTERNS)
+    self.hf_config = AutoConfig.from_pretrained(meta_folder)
     try:
-      self.generation_config = GenerationConfig.from_pretrained(path)
+      self.generation_config = GenerationConfig.from_pretrained(meta_folder)
     except OSError:
       self.generation_config = None
     flavor = qwen3_flavor(self.hf_config, path)
@@ -184,7 +203,7 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
       raise ValueError(f"torchtitan Qwen3 {flavor} and {path} disagree on a tied output head")
     self.adapter = spec.state_dict_adapter(spec.model, None)
     spec.model.update_from_config(config=SimpleNamespace(parallelism=self.parallelism, training=self.training))
-    folder = path if os.path.isdir(path) else self.snapshot(path)
+    folder = self.snapshot(path, allow_patterns=WEIGHT_PATTERNS)
 
     with torch.device("meta"), set_default_dtype(getattr(torch, WEIGHT_DTYPE)):
       model = spec.model.build()
@@ -246,17 +265,28 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
     if model.enable_weight_tying:
       model.tok_embeddings._parameters["weight"] = model.lm_head._parameters["weight"]
 
-  def snapshot(self, name: str) -> str:
-    """The model's files in the Hugging Face cache. Rank 0 downloads them; the others wait and then find them there,
-    since ranks downloading into one cache on a network volume at once fail with stale file handles."""
-    patterns = ["*.safetensors", "*.json"]
-    folder = None
-    try:
-      if is_primary():
+  def snapshot(self, name: str, allow_patterns: list[str] | None = None) -> str:
+    """Resolve `name` to a local cache folder. Rank 0 downloads and broadcasts the path so other ranks never race on
+    a shared network cache (which fails with stale file handles)."""
+    if os.path.isdir(name):
+      return name
+    patterns = WEIGHT_PATTERNS if allow_patterns is None else allow_patterns
+    folder: str | None = None
+    primary_exc: Exception | None = None
+    error: str | None = None
+    if is_primary():
+      try:
         folder = snapshot_download(name, allow_patterns=patterns)
-    finally:
-      barrier()
-    return folder or snapshot_download(name, allow_patterns=patterns)
+      except Exception as exc:
+        primary_exc = exc
+        error = f"{type(exc).__name__}: {exc}"
+    folder, error = broadcast_object((folder, error))
+    if error is not None:
+      if primary_exc is not None:
+        raise primary_exc
+      raise RuntimeError(f"Primary rank failed to download {name}: {error}")
+    assert folder is not None
+    return folder
 
   def prepare_model_for_training(self) -> None:
     assert self.model is not None, "Model is not loaded. Call load_base_model first."

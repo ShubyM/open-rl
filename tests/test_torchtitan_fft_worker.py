@@ -12,7 +12,14 @@ from safetensors.torch import load_file
 
 from server.model_metadata import WeightSyncConfig
 from server.training_requests_processor import build_worker
-from training.torchtitan_fft_worker import RowAttention, TorchTitanFFTTrainingWorker, qwen3_flavor, split_fused_qkv
+from training.torchtitan_fft_worker import (
+  METADATA_PATTERNS,
+  WEIGHT_PATTERNS,
+  RowAttention,
+  TorchTitanFFTTrainingWorker,
+  qwen3_flavor,
+  split_fused_qkv,
+)
 
 
 class TorchTitanFFTWorkerTest(unittest.TestCase):
@@ -131,33 +138,137 @@ class TorchTitanFFTWorkerTest(unittest.TestCase):
       self.assertEqual(meta["model_id"], "job-1")
       self.assertEqual(meta["kind"], "sampler")
 
-  def test_snapshot_downloads_on_primary_then_barriers(self) -> None:
+  def test_snapshot_downloads_on_primary_and_broadcasts_folder(self) -> None:
     worker = TorchTitanFFTTrainingWorker.__new__(TorchTitanFFTTrainingWorker)
     events: list[str] = []
 
     def fake_download(name: str, allow_patterns: list[str]) -> str:
-      events.append(f"download:{name}")
+      events.append(f"download:{name}:{allow_patterns}")
       return "/cache/model"
 
-    def fake_barrier() -> None:
-      events.append("barrier")
+    def fake_broadcast(value: object) -> object:
+      events.append("broadcast")
+      return value
 
     with (
       patch("training.torchtitan_fft_worker.is_primary", return_value=True),
       patch("training.torchtitan_fft_worker.snapshot_download", side_effect=fake_download),
-      patch("training.torchtitan_fft_worker.barrier", side_effect=fake_barrier),
+      patch("training.torchtitan_fft_worker.broadcast_object", side_effect=fake_broadcast),
     ):
       self.assertEqual(worker.snapshot("Qwen/Qwen3-8B"), "/cache/model")
-    self.assertEqual(events, ["download:Qwen/Qwen3-8B", "barrier"])
+    self.assertEqual(events, [f"download:Qwen/Qwen3-8B:{WEIGHT_PATTERNS}", "broadcast"])
 
     events.clear()
     with (
       patch("training.torchtitan_fft_worker.is_primary", return_value=False),
-      patch("training.torchtitan_fft_worker.snapshot_download", side_effect=fake_download),
-      patch("training.torchtitan_fft_worker.barrier", side_effect=fake_barrier),
+      patch("training.torchtitan_fft_worker.snapshot_download", side_effect=fake_download) as download_mock,
+      patch("training.torchtitan_fft_worker.broadcast_object", return_value=("/cache/model", None)),
     ):
       self.assertEqual(worker.snapshot("Qwen/Qwen3-8B"), "/cache/model")
-    self.assertEqual(events, ["barrier", "download:Qwen/Qwen3-8B"])
+      download_mock.assert_not_called()
+
+    with (
+      tempfile.TemporaryDirectory() as tmpdir,
+      patch("training.torchtitan_fft_worker.snapshot_download") as download_mock,
+      patch("training.torchtitan_fft_worker.broadcast_object") as broadcast_mock,
+    ):
+      self.assertEqual(worker.snapshot(tmpdir), tmpdir)
+      download_mock.assert_not_called()
+      broadcast_mock.assert_not_called()
+
+  def test_snapshot_propagates_primary_download_error_without_non_primary_fallback(self) -> None:
+    worker = TorchTitanFFTTrainingWorker.__new__(TorchTitanFFTTrainingWorker)
+    with (
+      patch("training.torchtitan_fft_worker.is_primary", return_value=True),
+      patch("training.torchtitan_fft_worker.snapshot_download", side_effect=OSError("hub unreachable")),
+      patch("training.torchtitan_fft_worker.broadcast_object", side_effect=lambda v: v),
+      self.assertRaisesRegex(OSError, "hub unreachable"),
+    ):
+      worker.snapshot("Qwen/Qwen3-8B")
+
+    with (
+      patch("training.torchtitan_fft_worker.is_primary", return_value=False),
+      patch("training.torchtitan_fft_worker.snapshot_download") as download_mock,
+      patch("training.torchtitan_fft_worker.broadcast_object", return_value=(None, "OSError: hub unreachable")),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "Primary rank failed to download Qwen/Qwen3-8B: OSError: hub unreachable"):
+        worker.snapshot("Qwen/Qwen3-8B")
+      download_mock.assert_not_called()
+
+  def test_load_base_model_snapshots_metadata_before_tokenizer_and_model(self) -> None:
+    worker = TorchTitanFFTTrainingWorker.__new__(TorchTitanFFTTrainingWorker)
+    worker.model = None
+    worker.base_model_name = None
+    worker.device = torch.device("cpu")
+    worker.weight_sync_cfg = WeightSyncConfig(strategy="full")
+    events: list[tuple[str, object]] = []
+    sentinel_tok = object()
+    sentinel_model = object()
+
+    def fake_snapshot(name: str, allow_patterns: list[str] | None = None) -> str:
+      events.append(("snapshot", (name, allow_patterns)))
+      return "/cache/qwen3-meta"
+
+    def fake_tokenizer(path: str) -> object:
+      events.append(("tokenizer", path))
+      return sentinel_tok
+
+    def fake_load_causal_lm(path: str, metadata_folder: str | None = None) -> object:
+      events.append(("load_causal_lm", (path, metadata_folder)))
+      return sentinel_model
+
+    with (
+      patch.object(worker, "snapshot", side_effect=fake_snapshot),
+      patch("training.torchtitan_fft_worker.AutoTokenizer.from_pretrained", side_effect=fake_tokenizer),
+      patch.object(worker, "_load_causal_lm", side_effect=fake_load_causal_lm),
+    ):
+      worker.load_base_model("Qwen/Qwen3-8B")
+
+    self.assertEqual(worker.base_model_name, "Qwen/Qwen3-8B")
+    self.assertIs(worker.tokenizer, sentinel_tok)
+    self.assertIs(worker.model, sentinel_model)
+    self.assertEqual(
+      events,
+      [
+        ("snapshot", ("Qwen/Qwen3-8B", METADATA_PATTERNS)),
+        ("tokenizer", "/cache/qwen3-meta"),
+        ("load_causal_lm", ("Qwen/Qwen3-8B", "/cache/qwen3-meta")),
+      ],
+    )
+
+  def test_load_causal_lm_reads_configs_from_snapshot_and_validates_before_weights(self) -> None:
+    worker = TorchTitanFFTTrainingWorker.__new__(TorchTitanFFTTrainingWorker)
+    worker.weight_sync_cfg = WeightSyncConfig(strategy="full")
+    fake_torchtitan = {
+      "torchtitan": MagicMock(),
+      "torchtitan.components": MagicMock(),
+      "torchtitan.components.checkpointer": MagicMock(),
+      "torchtitan.distributed": MagicMock(),
+      "torchtitan.distributed.activation_checkpoint": MagicMock(),
+      "torchtitan.experiments": MagicMock(),
+      "torchtitan.experiments.tpu": MagicMock(),
+      "torchtitan.experiments.tpu.kernels": MagicMock(),
+      "torchtitan.experiments.tpu.kernels.splash_attention": MagicMock(),
+      "torchtitan.experiments.tpu.qwen3": MagicMock(),
+      "torchtitan.experiments.tpu.qwen3.infra": MagicMock(),
+      "torchtitan.experiments.tpu.qwen3.infra.parallelize": MagicMock(),
+      "torchtitan.models": MagicMock(),
+      "torchtitan.models.qwen3": MagicMock(),
+      "torchtitan.tools": MagicMock(),
+      "torchtitan.tools.utils": MagicMock(),
+    }
+    unsupported_cfg = SimpleNamespace(model_type="llama", hidden_size=4096, num_hidden_layers=36)
+    with (
+      patch.dict("sys.modules", fake_torchtitan),
+      patch.object(worker, "snapshot", return_value="/cache/llama-meta") as snapshot_mock,
+      patch("training.torchtitan_fft_worker.AutoConfig.from_pretrained", return_value=unsupported_cfg) as config_mock,
+      patch("training.torchtitan_fft_worker.GenerationConfig.from_pretrained", side_effect=OSError("missing")) as gen_mock,
+      self.assertRaisesRegex(ValueError, "dense Qwen3"),
+    ):
+      worker._load_causal_lm("meta/Llama-3-8B")
+    snapshot_mock.assert_called_once_with("meta/Llama-3-8B", allow_patterns=METADATA_PATTERNS)
+    config_mock.assert_called_once_with("/cache/llama-meta")
+    gen_mock.assert_called_once_with("/cache/llama-meta")
 
   def test_build_worker_routes_torchtitan_and_rejects_lora(self) -> None:
     sentinel = object()
