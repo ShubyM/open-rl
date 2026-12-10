@@ -11,7 +11,11 @@ differ even at identical step weights. Two independent toggles in
    ``"temperature"``): re-applies temperature scaling and top-p nucleus
    truncation to the trainer's vocabulary logits before ``log_softmax`` so
    ``pi_trainer`` normalizes over the truncated nucleus support, matching
-   ``SamplingParams(top_p=..., temperature=...)`` on the sampler.
+   ``SamplingParams(top_p=..., temperature=...)`` on the sampler. Requires a
+   sampler returning ``processed_logprobs`` (for example GPU vLLM with
+   ``VLLM_LOGPROBS_MODE=processed_logprobs``); ``vllm-torchtpu`` currently
+   returns raw logprobs, so do not enable replay with a TPU sampler (MIS alone
+   works with raw logprobs).
 2. **Masked Importance Sampling (MIS)** (``loss_fn_config["mis_rho_min"]`` and/or
    ``loss_fn_config["mis_rho_max"]``): multiplies each token's surrogate
    objective by a detached binary indicator

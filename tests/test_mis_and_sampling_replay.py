@@ -139,6 +139,14 @@ class TestTopKBoundsAndWorkerParity(unittest.TestCase):
       (t_lp.sum() + k_lp.sum()).backward()
     self.assertEqual(mock_val.call_count, 1)
 
+  def test_torchtitan_worker_raises_clear_not_implemented_for_topk_or_replay(self) -> None:
+    from training.torchtitan_fft_worker import TorchTitanFFTTrainingWorker
+
+    worker = TorchTitanFFTTrainingWorker.__new__(TorchTitanFFTTrainingWorker)
+    x = torch.zeros((1, 2), dtype=torch.long)
+    with self.assertRaisesRegex(NotImplementedError, "TorchTitanFFTTrainingWorker"):
+      worker.compute_target_and_topk_logprobs(torch.nn.Identity(), x, x, x, top_p=0.9)
+
   def test_automodel_matches_base_worker_for_top_p_temp_softcap_and_topk(self) -> None:
     torch.manual_seed(0)
     model_a = _TinyLM(vocab_size=16, hidden_size=8, softcap=5.0)
