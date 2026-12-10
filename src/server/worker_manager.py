@@ -107,6 +107,8 @@ def worker_env(meta: TrainingModelMetadata, base_model: str, runtime: str, is_lo
     if meta.trainer_cp > 1:
       env["OPEN_RL_AUTOMODEL_CP"] = str(meta.trainer_cp)
   else:
+    if meta.sampler_dtype is not None:
+      env["OPEN_RL_SAMPLER_DTYPE"] = meta.sampler_dtype
     env["VLLM_SERVER_DEV_MODE"] = "1"
     env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     # The text-only class skips the multimodal front end vLLM otherwise builds
