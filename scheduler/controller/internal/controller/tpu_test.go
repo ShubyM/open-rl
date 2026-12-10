@@ -221,11 +221,11 @@ func TestTPUWorkerRequestsTheWholeNode(t *testing.T) {
 }
 
 // The chip count and the selector are the chosen node's own, whatever its
-// shape: a one-chip v7 node is requested as one chip.
+// shape: a one-chip v7x node (2x96Gi TensorCores) is requested as one chip.
 func TestTPUWorkerRequestMatchesTheNodeShape(t *testing.T) {
 	objects := append(tpuNode("tpu-a", "tpu-v6e-slice"), tpuNodeOf("tpu-b", "tpu7x", "1x1x1", 1)...)
 	big := tpuWorker("t", "model-a")
-	big.Spec.Accelerator.Memory = resource.MustParse("100Gi")
+	big.Spec.Accelerator.Memory = resource.MustParse("64Gi")
 	r := newReconciler(t, append(objects, big)...)
 
 	runReconcile(t, r, "t")
@@ -478,5 +478,70 @@ func TestTPUTopologyChips(t *testing.T) {
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("tpuTopologyChips(%q) = (%d, %v), want (%d, %v)", tc.topology, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// Dual-core TPU v7x nodes expose two logical 96Gi TensorCores per physical
+// chip:
+//   - a 4-chip 2x2x1 node matches Devices=8 and requests 4 physical chips;
+//     Devices=4 does not match.
+//   - a 1-chip 1x1x1 node matches Devices=2 (and single-device <= 96Gi) and
+//     requests 1 physical chip; single-device > 96Gi stays Pending.
+//   - a multi-host 2x2x2 slice on 4-chip hosts is still skipped based on
+//     physical chip count.
+func TestTPU7xDualCoreScheduling(t *testing.T) {
+	multiWorker := func(name string, devices int32, mem string) *openrlv1alpha1.Workload {
+		w := tpuWorker(name, "model-v7x")
+		w.Spec.Accelerator.Mode = openrlv1alpha1.AcceleratorModeMultiDevice
+		w.Spec.Accelerator.Devices = devices
+		w.Spec.Accelerator.Memory = resource.MustParse(mem)
+		return w
+	}
+
+	// 4-chip single-host (8 TensorCores) + multi-host 2x2x2 (skipped)
+	nodes := append(
+		tpuNodeOf("tpu-v7x-4t", "tpu7x", "2x2x1", 4),
+		tpuNodeOf("tpu-v7x-mh", "tpu7x", "2x2x2", 4)...,
+	)
+	r := newReconciler(t, append(nodes, multiWorker("mc8", 8, "35Gi"), multiWorker("mc4", 4, "35Gi"))...)
+	runReconcile(t, r, "mc8")
+	runReconcile(t, r, "mc4")
+
+	pod8 := getPod(t, r, "orw-mc8")
+	if pod8 == nil {
+		t.Fatal("mc8 did not create a pod on the 4-chip (8-TensorCore) tpu7x node")
+	}
+	want4t := map[string]string{NodeLabelTPUAccelerator: "tpu7x", NodeLabelTPUTopology: "2x2x1"}
+	if got := tpuChips(t, pod8); got != 4 || !maps.Equal(pod8.Spec.NodeSelector, want4t) {
+		t.Errorf("mc8 pod requests %d chips on %v, want 4 on %v", got, pod8.Spec.NodeSelector, want4t)
+	}
+	if pod4 := getPod(t, r, "orw-mc4"); pod4 != nil {
+		t.Errorf("mc4 unexpectedly created a pod on an 8-TensorCore tpu7x node: %+v", pod4.Spec.NodeSelector)
+	}
+	if status := getWorker(t, r, "mc4").Status; status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(status.Reason, "96Gi x 8") {
+		t.Errorf("mc4 status = %+v, want Pending naming 96Gi x 8 tpu7x pool", status)
+	}
+
+	// 1-chip single-host (2 TensorCores): Devices=2 fits (requests 1 chip),
+	// while a single-device worker asking for 100Gi (> 96Gi per core) waits.
+	tooBig := tpuWorker("single-100gi", "model-v7x")
+	tooBig.Spec.Accelerator.Memory = resource.MustParse("100Gi")
+	r1 := newReconciler(t, append(tpuNodeOf("tpu-v7x-1t", "tpu7x", "1x1x1", 1), multiWorker("mc2", 2, "64Gi"), tooBig)...)
+	runReconcile(t, r1, "mc2")
+	runReconcile(t, r1, "single-100gi")
+
+	pod2 := getPod(t, r1, "orw-mc2")
+	if pod2 == nil {
+		t.Fatal("mc2 did not create a pod on the 1-chip (2-TensorCore) tpu7x node")
+	}
+	want1t := map[string]string{NodeLabelTPUAccelerator: "tpu7x", NodeLabelTPUTopology: "1x1x1"}
+	if got := tpuChips(t, pod2); got != 1 || !maps.Equal(pod2.Spec.NodeSelector, want1t) {
+		t.Errorf("mc2 pod requests %d chips on %v, want 1 on %v", got, pod2.Spec.NodeSelector, want1t)
+	}
+	if podBig := getPod(t, r1, "orw-single-100gi"); podBig != nil {
+		t.Errorf("single-100gi unexpectedly created a pod on a 96Gi/core tpu7x node: %+v", podBig.Spec.NodeSelector)
+	}
+	if status := getWorker(t, r1, "single-100gi").Status; status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(status.Reason, "96Gi x 2") {
+		t.Errorf("single-100gi status = %+v, want Pending naming 96Gi x 2 tpu7x pool", status)
 	}
 }
