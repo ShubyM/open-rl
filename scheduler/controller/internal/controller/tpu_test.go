@@ -545,3 +545,95 @@ func TestTPU7xDualCoreScheduling(t *testing.T) {
 		t.Errorf("single-100gi status = %+v, want Pending naming 96Gi x 2 tpu7x pool", status)
 	}
 }
+
+// Whole-node TPU pods without an explicit memory limit get their container
+// memory limit derived from the chosen TPU shape's available host memory
+// (allocatable minus foreign pods), while explicit template limits and nodes
+// without reported allocatable memory are respected.
+func TestTPUWorkerMemoryLimitDerivedFromNodeShape(t *testing.T) {
+	foreignPod := func(name, nodeName, mem string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kube-system"},
+			Spec: corev1.PodSpec{
+				NodeName: nodeName,
+				Containers: []corev1.Container{{
+					Name: "agent",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(mem)},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+
+	// Two identical 700Gi TPU nodes: tpu-a has 100Gi reserved by a foreign pod,
+	// tpu-b has 10Gi reserved. tpuShape should prefer tpu-b (690Gi available)
+	// and derive a 690Gi memory limit while preserving the 40Gi request.
+	w := tpuWorker("t-auto", "model-a")
+	w.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("40Gi"),
+	}
+	objs := append(tpuNode("tpu-a", "tpu-v6e-slice"), tpuNode("tpu-b", "tpu-v6e-slice")...)
+	objs = append(objs, foreignPod("sys-a", "tpu-a", "100Gi"), foreignPod("sys-b", "tpu-b", "10Gi"), w)
+	r := newReconciler(t, objs...)
+	runReconcile(t, r, "t-auto")
+
+	pod := getPod(t, r, "orw-t-auto")
+	if pod == nil {
+		t.Fatal("t-auto did not create a pod")
+	}
+	res := pod.Spec.Containers[0].Resources
+	wantReq := resource.MustParse("40Gi")
+	wantLim := resource.MustParse("690Gi")
+	if !res.Requests[corev1.ResourceMemory].Equal(wantReq) {
+		t.Errorf("memory request = %s, want %s", res.Requests.Memory().String(), wantReq.String())
+	}
+	if !res.Limits[corev1.ResourceMemory].Equal(wantLim) {
+		t.Errorf("memory limit = %s, want %s", res.Limits.Memory().String(), wantLim.String())
+	}
+
+	// An explicit memory limit on the Workload template is preserved untouched.
+	wExplicit := tpuWorker("t-explicit", "model-b")
+	wExplicit.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("40Gi")},
+		Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Gi")},
+	}
+	if err := r.Create(context.Background(), wExplicit); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, "t-explicit")
+	podExplicit := getPod(t, r, "orw-t-explicit")
+	if podExplicit == nil {
+		t.Fatal("t-explicit did not create a pod")
+	}
+	wantExplicit := resource.MustParse("128Gi")
+	if got := podExplicit.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory]; !got.Equal(wantExplicit) {
+		t.Errorf("explicit memory limit = %s, want %s", got.String(), wantExplicit.String())
+	}
+
+	// A node reporting no allocatable memory leaves memory limits unset.
+	noMemNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "tpu-nomem", Labels: map[string]string{
+			NodeLabelEnabled:        "true",
+			NodeLabelTPUAccelerator: "tpu-v6e-slice",
+			NodeLabelTPUTopology:    "2x2",
+		}},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			TPUResource: *resource.NewQuantity(4, resource.DecimalSI),
+		}},
+	}
+	wNoMem := tpuWorker("t-nomem", "model-c")
+	wNoMem.Spec.Template.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("40Gi"),
+	}
+	rNoMem := newReconciler(t, noMemNode, wNoMem)
+	runReconcile(t, rNoMem, "t-nomem")
+	podNoMem := getPod(t, rNoMem, "orw-t-nomem")
+	if podNoMem == nil {
+		t.Fatal("t-nomem did not create a pod")
+	}
+	if _, hasLimit := podNoMem.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory]; hasLimit {
+		t.Errorf("memory limit set on node without allocatable memory: %s", podNoMem.Spec.Containers[0].Resources.Limits.Memory().String())
+	}
+}
