@@ -99,9 +99,11 @@ SHARDED_TRAINER_HOST_BYTES_PER_PARAM = 4
 # Qwen2.5-0.5B at the 16384-token / 256-seq tier, which OOM-killed an 8 GiB
 # pod limit) while staying well within a 48 GB v5e node's host memory.
 HOST_OVERHEAD_BYTES = {("gpu", "trainer"): 20 * GIB, ("gpu", "sampler"): 24 * GIB, ("tpu", "trainer"): 23 * GIB, ("tpu", "sampler"): 16 * GIB}
-# Limits equal requests. Placement admits pods by request, so a pod that
-# could burst past it can push a co-seated neighbour into the kernel's OOM
-# killer; an 8B FFT sampler ran at 39Gi against a 34Gi request.
+# Limits equal requests on GPU hosts, where multiple workers can share a node
+# (multi-GPU or time-slicing) and a bursting pod can push a co-seated neighbour
+# into the kernel's OOM killer (an 8B FFT sampler ran at 39Gi against a 34Gi
+# request). TPU workers own a whole node, so their estimator omits the memory
+# limit and lets the scheduler cap the container from the node's available RAM.
 HOST_LIMIT_FACTOR = 1.0
 
 
@@ -113,15 +115,18 @@ def gib(n: int) -> str:
 class Footprint:
   accelerator_bytes: int
   host_request_bytes: int
-  host_limit_bytes: int
+  host_limit_bytes: int | None
 
   @property
   def accelerator(self) -> str:
     return gib(self.accelerator_bytes)
 
   @property
-  def resources(self) -> dict:
-    return {"requests": {"memory": gib(self.host_request_bytes)}, "limits": {"memory": gib(self.host_limit_bytes)}}
+  def resources(self) -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {"requests": {"memory": gib(self.host_request_bytes)}}
+    if self.host_limit_bytes is not None:
+      result["limits"] = {"memory": gib(self.host_limit_bytes)}
+    return result
 
 
 def sampler_device_bytes(params: int, kv_bytes_per_token: int, kind: str) -> int:
@@ -164,4 +169,5 @@ def footprint(
     host = params * SHARDED_TRAINER_HOST_BYTES_PER_PARAM + HOST_OVERHEAD_BYTES[(accelerator, role)] * devices
   else:
     host = (params * HOST_BYTES_PER_PARAM[(kind, role)] + HOST_OVERHEAD_BYTES[(accelerator, role)]) * devices
-  return Footprint(device, host, int(host * HOST_LIMIT_FACTOR))
+  host_limit = None if accelerator == "tpu" else int(host * HOST_LIMIT_FACTOR)
+  return Footprint(device, host, host_limit)

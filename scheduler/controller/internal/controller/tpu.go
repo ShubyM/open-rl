@@ -190,6 +190,15 @@ func tpuHasDeviceFit(request placement.Request, fleet *placement.Fleet) bool {
 	return false
 }
 
+// tpuAvailableHostBytes returns the host memory left on a TPU node after
+// foreign system pods, or 0 when the node reports no allocatable memory.
+func tpuAvailableHostBytes(node *placement.Node) int64 {
+	if node.HostMemoryBytes <= 0 {
+		return 0
+	}
+	return max(int64(0), node.HostMemoryBytes-node.HostReservedBytes)
+}
+
 func tpuShapeLess(a, b *placement.Node) bool {
 	if a.DeviceMemoryBytes != b.DeviceMemoryBytes {
 		return a.DeviceMemoryBytes < b.DeviceMemoryBytes
@@ -197,11 +206,17 @@ func tpuShapeLess(a, b *placement.Node) bool {
 	if a.DeviceCount != b.DeviceCount {
 		return a.DeviceCount < b.DeviceCount
 	}
+	if availA, availB := tpuAvailableHostBytes(a), tpuAvailableHostBytes(b); availA != availB {
+		return availA > availB
+	}
 	return a.Name < b.Name
 }
 
 // attachTPUChips requests every physical chip of the node shape on the worker
-// container and selects that shape's nodes.
+// container, selects that shape's nodes, and—when the template omits a memory
+// limit—caps the container at the chosen shape's available host memory so
+// whole-node TPU workers can use their host RAM without being pinned to their
+// admission request or hit by a namespace LimitRange default.
 func attachTPUChips(pod *corev1.Pod, worker *openrlv1alpha1.Workload, shape *placement.Node) {
 	pod.Spec.NodeSelector = maps.Clone(shape.Selector)
 	reqChips := shape.PodResourceCount
@@ -223,5 +238,10 @@ func attachTPUChips(pod *corev1.Pod, worker *openrlv1alpha1.Workload, shape *pla
 		}
 		c.Resources.Requests[TPUResource] = chips
 		c.Resources.Limits[TPUResource] = chips
+		if _, hasMemLimit := c.Resources.Limits[corev1.ResourceMemory]; !hasMemLimit {
+			if avail := tpuAvailableHostBytes(shape); avail > 0 && avail >= c.Resources.Requests.Memory().Value() {
+				c.Resources.Limits[corev1.ResourceMemory] = *resource.NewQuantity(avail, resource.BinarySI)
+			}
+		}
 	}
 }
