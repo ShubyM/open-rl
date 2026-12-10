@@ -124,6 +124,21 @@ class TestTopKBoundsAndWorkerParity(unittest.TestCase):
     with self.assertRaises(ValueError):
       auto_worker.compute_target_and_topk_logprobs(model, input_ids, attn, targets, topk_token_ids=bad_topk)
 
+  def test_topk_validation_runs_once_across_chunks_and_backward(self) -> None:
+    model = _TinyLM(vocab_size=16, hidden_size=8)
+    input_ids = torch.tensor([[1, 2, 3, 4]])
+    attn = torch.ones_like(input_ids)
+    targets = torch.tensor([[2, 3, 4, 5]])
+    topk_ids = torch.tensor([[[0, 1], [2, 3], [4, 5], [6, 7]]])
+
+    base_worker = BaseTrainerWorker()
+    base_worker.device = torch.device("cpu")
+    base_worker.LOGPROB_CHUNK_TOKENS = 1
+    with mock.patch("training.trainer_worker.validate_topk_token_ids", wraps=validate_topk_token_ids) as mock_val:
+      t_lp, k_lp = base_worker.compute_target_and_topk_logprobs(model, input_ids, attn, targets, topk_token_ids=topk_ids)
+      (t_lp.sum() + k_lp.sum()).backward()
+    self.assertEqual(mock_val.call_count, 1)
+
   def test_automodel_matches_base_worker_for_top_p_temp_softcap_and_topk(self) -> None:
     torch.manual_seed(0)
     model_a = _TinyLM(vocab_size=16, hidden_size=8, softcap=5.0)

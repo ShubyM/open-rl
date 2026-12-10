@@ -71,7 +71,15 @@ def chunk_target_and_topk_logprobs(
   temperature: float,
   topk_token_ids: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-  """Chunked target and optional top-K logprobs with fp32 top-p / temperature replay."""
+  """Chunked target and optional top-K logprobs with fp32 top-p / temperature replay.
+
+  Callers validate `topk_token_ids` once upfront before chunking so gradient
+  checkpointing does not repeat `.item()` device syncs per chunk in forward
+  and backward passes.
+  """
+  # Match chunk_target_logprobs: keep torch_tpu fused eager mode from fusing every chunk into one all-logits program.
+  if hidden.device.type == "tpu":
+    torch.accelerator.synchronize()
   logits = head(hidden)
   if softcap is not None:
     logits = torch.tanh(logits / softcap) * softcap
@@ -82,7 +90,6 @@ def chunk_target_and_topk_logprobs(
   target_lp = logits.gather(dim=-1, index=target_token_ids.unsqueeze(-1)).squeeze(-1) - lse
   if topk_token_ids is None:
     return target_lp, hidden.new_empty((0,))
-  validate_topk_token_ids(topk_token_ids, logits.shape[-1])
   topk_lp = logits.gather(dim=-1, index=topk_token_ids) - lse.unsqueeze(-1)
   return target_lp, topk_lp
 
@@ -527,8 +534,13 @@ class BaseTrainerWorker:
     head = model.get_output_embeddings()
     if topk_token_ids is not None:
       weight = getattr(head, "weight", None)
-      if weight is not None:
-        validate_topk_token_ids(topk_token_ids, int(weight.shape[0]))
+      vocab_size = (
+        int(weight.shape[0])
+        if weight is not None
+        else getattr(head, "out_features", None) or getattr(model.config.get_text_config(), "vocab_size", None)
+      )
+      if vocab_size is not None:
+        validate_topk_token_ids(topk_token_ids, int(vocab_size))
     outputs = model(input_ids, attention_mask=attention_mask, use_cache=False, logits_to_keep=1, output_hidden_states=True, return_dict=True)
     hidden = outputs.hidden_states[-1][:, :target_len].reshape(batch_size * target_len, -1)
     targets = target_token_ids.reshape(-1)

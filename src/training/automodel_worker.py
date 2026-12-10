@@ -144,7 +144,6 @@ def chunk_target_and_topk_logprob(
   target_lp = logits.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1) - lse
   if topk_token_ids is None:
     return target_lp, hidden.new_empty((0,))
-  validate_topk_token_ids(topk_token_ids, logits.shape[-1])
   topk_lp = logits.gather(dim=-1, index=topk_token_ids) - lse.unsqueeze(-1)
   return target_lp, topk_lp
 
