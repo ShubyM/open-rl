@@ -5,6 +5,14 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+LOGPROBS_MODES = ("raw_logprobs", "processed_logprobs")
+# Default and hard upper bounds for `topk_sample_logprobs` on vLLM samplers.
+# vLLM's stock default is 20, which would reject common K=64 requests at runtime if omitted.
+# Allocate +1 in the default engine cap to cover the extra candidate slot when the sampled token falls outside top-K.
+DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS = 64
+MAX_TOPK_SAMPLE_LOGPROBS = 1024
+DEFAULT_VLLM_MAX_LOGPROBS = DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS + 1
+
 # Every setting the sampler engine reads from the environment. The API server passes each one to sampler pods, so an
 # engine in the sampler's process and a vllm serve replica see the same values. VLLM_ARCHITECTURE_OVERRIDE depends on
 # the model, so worker_env sets it for each pod instead.
@@ -17,7 +25,50 @@ ENGINE_ENV = (
   "VLLM_ENABLE_MULTIMODAL",
   "VLLM_MAX_LORAS",
   "VLLM_MAX_LORA_RANK",
+  "VLLM_LOGPROBS_MODE",
+  "VLLM_MAX_LOGPROBS",
 )
+
+
+def vllm_max_logprobs() -> int:
+  """Effective vLLM `max_logprobs` engine cap.
+
+  Explicit `VLLM_MAX_LOGPROBS` wins (including vLLM's `-1` unlimited sentinel).
+  When unset, GPU samplers default to `DEFAULT_VLLM_MAX_LOGPROBS` (65, covering
+  `K=64 + 1` extra candidate slot with zero overhead when `logprobs=0`), while
+  TPU samplers default to `0` to avoid per-step top-K overhead on TPU when
+  `topk_sample_logprobs` is not requested.
+  """
+  raw = os.getenv("VLLM_MAX_LOGPROBS")
+  if not raw:
+    # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4314): Remove the TPU-specific
+    # `0` default once vllm-torchtpu avoids per-step top-K overhead when `logprobs=0`.
+    return 0 if on_tpu_platform() else DEFAULT_VLLM_MAX_LOGPROBS
+  value = int(raw)
+  if value < -1:
+    raise ValueError(f"VLLM_MAX_LOGPROBS must be >= -1, got {value}")
+  return value
+
+
+def max_topk_sample_logprobs() -> int:
+  """Maximum `topk_sample_logprobs` a vLLM sampler can serve under the active VLLM_MAX_LOGPROBS setting."""
+  if not os.getenv("VLLM_MAX_LOGPROBS"):
+    return 0 if on_tpu_platform() else DEFAULT_MAX_TOPK_SAMPLE_LOGPROBS
+  limit = vllm_max_logprobs()
+  if limit == -1:
+    return MAX_TOPK_SAMPLE_LOGPROBS
+  return min(MAX_TOPK_SAMPLE_LOGPROBS, limit)
+
+
+def logprobs_engine_kwargs() -> dict[str, Any]:
+  """Which distribution the sampler's logprobs describe, and how many it may return."""
+  kwargs: dict[str, Any] = {"max_logprobs": vllm_max_logprobs()}
+  mode = os.getenv("VLLM_LOGPROBS_MODE")
+  if mode:
+    if mode not in LOGPROBS_MODES:
+      raise ValueError(f"VLLM_LOGPROBS_MODE must be one of {', '.join(LOGPROBS_MODES)}, got {mode!r}")
+    kwargs["logprobs_mode"] = mode
+  return kwargs
 
 
 def text_only_engine_kwargs() -> dict:
@@ -124,13 +175,31 @@ def detected_device_memory_bytes() -> int:
 
 
 def sample_params(r: Mapping[str, Any]) -> dict[str, Any]:
-  """vLLM sampling params for a pool record, asking for the logprobs every result carries."""
-  return {**r["sampling_params"], "logprobs": 0, "prompt_logprobs": 0 if r["include_prompt_logprobs"] else None}
+  """vLLM sampling params for a pool record, asking for the logprobs (and top-K when requested) every result carries."""
+  topk_k = int(r.get("topk_sample_logprobs") or 0)
+  logprobs = max(1, topk_k) if topk_k > 0 else 0
+  return {**r["sampling_params"], "logprobs": logprobs, "prompt_logprobs": 0 if r["include_prompt_logprobs"] else None}
 
 
-def sample_result(sequences: list[tuple[list[int], list[float], str]], prompt_logprobs: list[float | None] | None) -> dict[str, Any]:
-  """The result a pool saves for a record, from each sequence's tokens, logprobs and stop reason."""
-  result: dict[str, Any] = {"type": "sample", "sequences": [{"tokens": t, "logprobs": lp, "stop_reason": s} for t, lp, s in sequences]}
+def sample_result(
+  sequences: list[tuple[list[int], list[float], str] | tuple[list[int], list[float], str, list[list[tuple[int, float]]] | None]],
+  prompt_logprobs: list[float | None] | None,
+  topk_k: int = 0,
+) -> dict[str, Any]:
+  """The result a pool saves for a record, from each sequence's tokens, logprobs, stop reason, and optional top-K logprobs."""
+  seq_dicts: list[dict[str, Any]] = []
+  for item in sequences:
+    if len(item) == 4:
+      t, lp, s, topk_lp = item
+    else:
+      t, lp, s = item
+      topk_lp = None
+    entry: dict[str, Any] = {"tokens": t, "logprobs": lp, "stop_reason": s}
+    if topk_lp is not None:
+      entry["topk_logprobs"] = topk_lp
+      entry["topk_k"] = int(topk_k)
+    seq_dicts.append(entry)
+  result: dict[str, Any] = {"type": "sample", "sequences": seq_dicts}
   if prompt_logprobs is not None:
     result["prompt_logprobs"] = prompt_logprobs
   return result
@@ -145,11 +214,10 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
   # A checkpoint's generation_config.json could add sampling params the client never asked for, such as a repetition penalty.
   args["generation_config"] = "vllm"
   args["max_model_len"] = int(os.getenv("VLLM_MAX_MODEL_LEN", "8192"))
-  # With vLLM's default of 20, the runner also computes a top-20 over the vocabulary on every decode step which is not needed for OpenRL.
-  args["max_logprobs"] = 0
   # vLLM's own default of 0.92 has run FFT delta applies out of memory on an L4.
   args["gpu_memory_utilization"] = gpu_memory_utilization()
   args.update(sampler_batch_limits())
+  args.update(logprobs_engine_kwargs())
   if os.getenv("VLLM_ENFORCE_EAGER", "0") == "1":
     args["enforce_eager"] = True
   elif not on_tpu_platform():
