@@ -88,7 +88,6 @@ def check_sampler_dtype(fine_tuning_type: str, sampler_dtype: str, sampler_accel
     raise ValueError(f"openrl.sampler_dtype={sampler_dtype} is GPU-only and not supported on TPU samplers; use openrl.sampler_dtype=fp8 on TPU")
 
 
-
 def check_master_dtype(fine_tuning_type: str, master_dtype: str) -> None:
   """Raise ValueError unless master_dtype is supported for fine_tuning_type.
   LoRA adapters already train in float32; full fine-tuning supports float32

@@ -133,17 +133,24 @@ def parse_gib(value: str) -> int:
   return int(gib_val * GIB)
 
 
+FFT_TRAINER_HOST_MEMORY_ENV: dict[Accelerator, str] = {
+  "gpu": "OPEN_RL_FFT_TRAINER_GPU_HOST_MEMORY",
+  "tpu": "OPEN_RL_FFT_TRAINER_TPU_HOST_MEMORY",
+}
+
+
 def check_fft_trainer_host_memory() -> None:
-  """Validate ``OPEN_RL_FFT_TRAINER_HOST_MEMORY`` eagerly at API server startup."""
-  if "OPEN_RL_FFT_TRAINER_HOST_MEMORY" not in os.environ:
-    return
-  raw = os.environ["OPEN_RL_FFT_TRAINER_HOST_MEMORY"]
-  if raw == "":
-    return
-  try:
-    parse_gib(raw)
-  except ValueError as exc:
-    raise RuntimeError(f"OPEN_RL_FFT_TRAINER_HOST_MEMORY={raw!r} is invalid: {exc}") from exc
+  """Validate FFT trainer host memory override env vars eagerly at API server startup."""
+  for env_name in ("OPEN_RL_FFT_TRAINER_HOST_MEMORY", *FFT_TRAINER_HOST_MEMORY_ENV.values()):
+    if env_name not in os.environ:
+      continue
+    raw = os.environ[env_name]
+    if raw == "":
+      continue
+    try:
+      parse_gib(raw)
+    except ValueError as exc:
+      raise RuntimeError(f"{env_name}={raw!r} is invalid: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -208,7 +215,13 @@ def footprint(
   if role == "trainer" and kind == "full" and master_dtype == "float32":
     device += params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM // shards
     host += params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM * (1 if shards > 1 else devices)
-  override = os.getenv("OPEN_RL_FFT_TRAINER_HOST_MEMORY") if (kind, role) == ("full", "trainer") else None
+  override: str | None = None
+  if (kind, role) == ("full", "trainer"):
+    override = os.getenv(FFT_TRAINER_HOST_MEMORY_ENV[accelerator])
+    # Legacy unscoped override applies to GPU only so a GPU override does not
+    # exceed smaller TPU node host memory on mixed GPU+TPU clusters.
+    if not override and accelerator == "gpu":
+      override = os.getenv("OPEN_RL_FFT_TRAINER_HOST_MEMORY")
   if override:
     host = parse_gib(override)
   host_limit = None if accelerator == "tpu" else int(host * HOST_LIMIT_FACTOR)

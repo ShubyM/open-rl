@@ -251,11 +251,19 @@ class WorkerEnvAndSizingTest(unittest.TestCase):
 
   def test_fft_trainer_host_memory_override(self) -> None:
     with patch.dict(os.environ, {"OPEN_RL_FFT_TRAINER_HOST_MEMORY": "180Gi"}):
-      fp = footprint("Qwen/Qwen3-4B", "full", "trainer", master_dtype="float32")
-      sampler_fp = footprint("Qwen/Qwen3-4B", "full", "sampler", master_dtype="float32")
-    self.assertEqual(fp.resources["requests"]["memory"], "180Gi")
-    self.assertEqual(fp.resources["limits"]["memory"], "180Gi")
+      gpu_fp = footprint("Qwen/Qwen3-4B", "full", "trainer", "gpu", master_dtype="float32")
+      tpu_fp = footprint("Qwen/Qwen3-0.6B", "full", "trainer", "tpu")
+      sampler_fp = footprint("Qwen/Qwen3-4B", "full", "sampler", "gpu", master_dtype="float32")
+    self.assertEqual(gpu_fp.resources["requests"]["memory"], "180Gi")
+    self.assertEqual(gpu_fp.resources["limits"]["memory"], "180Gi")
+    self.assertNotEqual(tpu_fp.resources["requests"]["memory"], "180Gi")
     self.assertNotEqual(sampler_fp.resources["requests"]["memory"], "180Gi")
+
+    with patch.dict(os.environ, {"OPEN_RL_FFT_TRAINER_GPU_HOST_MEMORY": "200Gi", "OPEN_RL_FFT_TRAINER_TPU_HOST_MEMORY": "64Gi"}):
+      gpu_scoped = footprint("Qwen/Qwen3-4B", "full", "trainer", "gpu", master_dtype="float32")
+      tpu_scoped = footprint("Qwen/Qwen3-0.6B", "full", "trainer", "tpu")
+    self.assertEqual(gpu_scoped.resources["requests"]["memory"], "200Gi")
+    self.assertEqual(tpu_scoped.resources["requests"]["memory"], "64Gi")
 
   def test_scheduler_describe_worker_sizes_for_fp32_masters(self) -> None:
     store = InMemoryStateStore()
@@ -510,10 +518,11 @@ class WorkerEnvAndSizingTest(unittest.TestCase):
     for bad in ("", "   ", "0", "-10Gi", "nan", "inf", "180GiB", "180gi", "abc"):
       with self.subTest(bad=bad), self.assertRaises(ValueError):
         parse_gib(bad)
-    with patch.dict(os.environ, {"OPEN_RL_FFT_TRAINER_HOST_MEMORY": "badGiB"}), self.assertRaises(RuntimeError):
-      check_fft_trainer_host_memory()
-    with patch.dict(os.environ, {"OPEN_RL_FFT_TRAINER_HOST_MEMORY": "180Gi"}):
-      check_fft_trainer_host_memory()
+    for env_name in ("OPEN_RL_FFT_TRAINER_HOST_MEMORY", "OPEN_RL_FFT_TRAINER_GPU_HOST_MEMORY", "OPEN_RL_FFT_TRAINER_TPU_HOST_MEMORY"):
+      with patch.dict(os.environ, {env_name: "badGiB"}), self.assertRaises(RuntimeError):
+        check_fft_trainer_host_memory()
+      with patch.dict(os.environ, {env_name: "180Gi"}):
+        check_fft_trainer_host_memory()
 
   def test_openrl_status_exposes_master_dtype(self) -> None:
     from server.openrl_status import settings_of

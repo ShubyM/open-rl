@@ -290,6 +290,7 @@ class AutomodelTrainingWorker(BaseTrainerWorker):
       alpha=config.lora_alpha,
       dropout=config.lora_dropout,
       lora_A_init="kaiming",
+      lora_dtype=torch.float32,
       use_triton=False,
     )
 

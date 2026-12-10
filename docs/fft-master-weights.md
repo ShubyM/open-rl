@@ -37,10 +37,10 @@ Supported values for `openrl.master_dtype`:
 
 - `float32`: keep FP32 master weights and FP32 AdamW moments for FFT.
 - `bfloat16` or unset (default): keep weights and moments in the compute dtype (`torch.optim.AdamW`).
-- LoRA adapters always train in `float32`; passing `openrl.master_dtype=bfloat16` with `fine_tuning_type=lora` is rejected with HTTP 400.
+- LoRA adapters train in `float32` on the PyTorch LoRA backend and multi-GPU Automodel (note: on single-rank Automodel FSDP2, NeMo casts unsharded adapters back to `bfloat16`); passing `openrl.master_dtype=bfloat16` with `fine_tuning_type=lora` is rejected with HTTP 400.
 
 ## Memory sizing
 
 FP32 master weights and FP32 AdamW moments add 8 bytes per parameter to both the FFT trainer's device memory claim and its host memory request/limit (for example, ~30 GiB / 32 GB on a 4B model, assuming GPU AdamW). The estimator applies this automatically whenever `openrl.master_dtype=float32` is set on a full fine-tuning job.
 
-If you need to override the FFT trainer host memory request/limit on a cluster, set `OPEN_RL_FFT_TRAINER_HOST_MEMORY` (for example `OPEN_RL_FFT_TRAINER_HOST_MEMORY=180Gi`) on the API server.
+If you need to override the FFT trainer host memory request/limit on a cluster, set `OPEN_RL_FFT_TRAINER_GPU_HOST_MEMORY` (or legacy `OPEN_RL_FFT_TRAINER_HOST_MEMORY`, which applies to GPU only so mixed GPU+TPU clusters are unaffected) or `OPEN_RL_FFT_TRAINER_TPU_HOST_MEMORY` on the API server.
