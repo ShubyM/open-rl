@@ -19,24 +19,27 @@ To enable Kueue, set `OPEN_RL_KUEUE_QUEUE` on the API server to your Kueue `Loca
 Kueue ignores unlabeled nodes because you size `ClusterQueue` `nominalQuota` to only the GPUs on `openrl.io/kueue=true` nodes, match that label on the `ResourceFlavor`, and only queued pods carry a Kueue queue label. On the OpenRL side, `open-rl-scheduler` enforces the same boundary symmetrically via required pod `NodeAffinity`.
 
 ```yaml
-apiVersion: kueue.x-k8s.io/v1beta1
+apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata: { name: kueue-gpu-pool }
 spec:
   nodeLabels: { openrl.io/kueue: "true" }
 ---
-apiVersion: kueue.x-k8s.io/v1beta1
+apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata: { name: openrl-cq }
 spec:
   namespaceSelector: {}
   resourceGroups:
-    - coveredResources: ["nvidia.com/gpu"]
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
       flavors:
         - name: kueue-gpu-pool
-          resources: [{ name: "nvidia.com/gpu", nominalQuota: "8" }]
+          resources:
+            - { name: "cpu", nominalQuota: "64" }
+            - { name: "memory", nominalQuota: "512Gi" }
+            - { name: "nvidia.com/gpu", nominalQuota: "8" }
 ---
-apiVersion: kueue.x-k8s.io/v1beta1
+apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
 metadata: { name: gang-lq, namespace: openrl-system }
 spec: { clusterQueue: openrl-cq }
