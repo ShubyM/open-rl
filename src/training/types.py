@@ -58,7 +58,8 @@ TRAINER_BACKENDS = ("pytorch", "automodel", "torchtitan")
 # Precision modes supported by the vLLM sampler:
 # - fp8: platform-appropriate FP8 (on TPU: vLLM-TPU online per-output-channel W8 +
 #   dynamic per-token A8 linear layers with BF16 KV cache/norms/lm_head;
-#   on GPU: blockwise FP8).
+#   on GPU: 128x128 blockwise W8 + 1x128 groupwise A8 linear layers, BF16 KV
+#   cache/norms, and unquantized BF16 lm_head accumulated in FP32).
 # - fp8_per_block, fp8_per_tensor: GPU-only FP8 quantization modes.
 SamplerDtype = Literal["float32", "bfloat16", "fp8", "fp8_per_block", "fp8_per_tensor"]
 SAMPLER_DTYPES: tuple[str, ...] = ("float32", "bfloat16", "fp8", "fp8_per_block", "fp8_per_tensor")

@@ -109,6 +109,8 @@ def worker_env(meta: TrainingModelMetadata, base_model: str, runtime: str, is_lo
   else:
     if meta.sampler_dtype is not None:
       env["OPEN_RL_SAMPLER_DTYPE"] = meta.sampler_dtype
+    if os.getenv("OPEN_RL_FP8_LM_HEAD") == "1" and meta.accelerator_for(role) == "gpu":
+      env["OPEN_RL_FP8_LM_HEAD"] = "1"
     env["VLLM_SERVER_DEV_MODE"] = "1"
     env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     # The text-only class skips the multimodal front end vLLM otherwise builds
