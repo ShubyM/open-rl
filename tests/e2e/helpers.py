@@ -1,10 +1,13 @@
-"""Shared E2E helpers: env config, metadata tags, and OpenRL client lifecycle."""
+"""Shared E2E helpers: env config, metadata tags, OpenRL client lifecycle, and Tinker script runner."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import urllib.request
 from collections.abc import Iterator
@@ -19,7 +22,8 @@ except ImportError:
   tinker = cast(Any, None)
   types = cast(Any, None)
 
-MODEL_ID_RE = re.compile(r"(?:initialized for (?:model|session) |model_id=|tinker://)([a-f0-9-]+)")
+REPO_ROOT = Path(os.getenv("OPEN_RL_ROOT") or Path(__file__).resolve().parents[2])
+MODEL_ID_RE = re.compile(r"(?:initialized for model |model_id=|tinker://)([a-z0-9-]+(?::train:\d+)?)")
 _TAG_LOCK = threading.Lock()
 
 
@@ -72,12 +76,7 @@ def build_tags(*, mode: str = "lora", recipe: str = "rl", **metadata: str) -> di
     tags["trainer_accel_prefs"] = tags["sampler_accel_prefs"] = accel()
   if mode == "full" and accel() == "tpu":
     tags.setdefault("exclusive", "true")
-  for env_k, tag_k in (
-    ("TRAINER_BACKEND", "trainer_backend"),
-    ("TRAINER_DTYPE", "trainer_dtype"),
-    ("SAMPLER_DTYPE", "sampler_dtype"),
-    ("MASTER_DTYPE", "master_dtype"),
-  ):
+  for env_k, tag_k in (("TRAINER_BACKEND", "trainer_backend"), ("SAMPLER_DTYPE", "sampler_dtype")):
     if v := os.getenv(env_k):
       tags.setdefault(tag_k, v)
   tags.update(metadata)
@@ -107,13 +106,13 @@ def open_model(
 ) -> Iterator[tuple[Any, Any]]:
   assert tinker is not None, "Run E2E tests in the examples environment (`./tests/e2e/run.sh test ...`)"
   target_model = base_model or model_name()
-  client = tinker.ServiceClient(api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"), base_url=base_url())
-  with scoped_tags(build_tags(mode=mode, recipe=recipe, **metadata)):
-    fut = (
-      client.create_training_client_from_state(from_state, base_model=target_model)
-      if from_state
-      else client.create_lora_training_client(base_model=target_model, rank=16, seed=0, train_attn=True, train_mlp=True, train_unembed=False)
-    )
+  user_metadata = {f"openrl.{k}": v for k, v in build_tags(mode=mode, recipe=recipe, **metadata).items()}
+  client = tinker.ServiceClient(user_metadata=user_metadata, api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"), base_url=base_url())
+  fut = (
+    client.create_training_client_from_state(from_state, base_model=target_model)
+    if from_state
+    else client.create_lora_training_client(base_model=target_model, rank=16, seed=0, train_attn=True, train_mlp=True, train_unembed=False)
+  )
   trainer, ok = fut.result(), False
   try:
     yield trainer, trainer.get_tokenizer()
@@ -124,3 +123,52 @@ def open_model(
       client.close("success" if ok else "errored").result()
     except Exception:
       pass
+
+
+def run_script(name: str, args: list[str], *, mode: str = "lora", recipe: str = "rl", **metadata: str) -> list[dict[str, Any]]:
+  """Run any Tinker script with OpenRL metadata tags, model cleanup on exit, and metrics.jsonl loading."""
+  log_dir = log_root() / name
+  shutil.rmtree(log_dir, ignore_errors=True)
+  log_dir.mkdir(parents=True, exist_ok=True)
+  tags = build_tags(mode=mode, recipe=recipe, **metadata)
+  env = {
+    **os.environ,
+    "PYTHONUNBUFFERED": "1",
+    "BASE_URL": base_url(),
+    "OPEN_RL_BASE_URL": base_url(),
+    "TINKER_BASE_URL": base_url(),
+    "E2E_LOG_DIR": str(log_dir),
+    "TINKER_API_KEY": os.getenv("TINKER_API_KEY", "tml-dummy-key"),
+    "TINKER_TAGS": ",".join(f"openrl.{k}={v}" for k, v in sorted(tags.items())),
+    "PYTHONPATH": f"{REPO_ROOT / 'examples'}:{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else str(REPO_ROOT / "examples"),
+  }
+  lines: list[str] = []
+  try:
+    with subprocess.Popen(
+      [sys.executable, *args], cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    ) as proc:
+      try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+          sys.stdout.write(line)
+          sys.stdout.flush()
+          lines.append(line)
+        rc = proc.wait()
+      except BaseException:
+        proc.terminate()
+        try:
+          proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+          proc.kill()
+          proc.wait()
+        raise
+    assert rc == 0, f"{name} exited {rc}"
+  finally:
+    output = "".join(lines)
+    mids = set(MODEL_ID_RE.findall(output))
+    if (ckpt := log_dir / "checkpoints.jsonl").exists():
+      mids.update(re.findall(r"tinker://([a-z0-9-]+(?::train:\d+)?)/", ckpt.read_text()))
+    for mid in sorted(mids):
+      delete_model(mid)
+  metrics = log_dir / "metrics.jsonl"
+  return [json.loads(line) for line in metrics.read_text().splitlines() if line.strip()] if metrics.exists() else []
