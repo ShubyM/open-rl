@@ -5,12 +5,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -188,24 +190,30 @@ func validateTemplate(worker *openrlv1alpha1.Workload) error {
 		return fmt.Errorf("template references resource claims; the claim is placement's")
 	}
 
-	found := false
 	workerName := workerContainerName(worker)
-	for i := range spec.Containers {
-		c := &spec.Containers[i]
-		if c.Name == workerName {
-			found = true
-		}
+	if !slices.ContainsFunc(spec.Containers, func(c corev1.Container) bool { return c.Name == workerName }) {
+		return fmt.Errorf("template has no container named %q (spec.workerContainerName)", workerName)
+	}
+	if err := validateContainers(spec.Containers); err != nil {
+		return err
+	}
+	return validateContainers(spec.InitContainers)
+}
+
+func validateContainers(containers []corev1.Container) error {
+	for i := range containers {
+		c := &containers[i]
 		if len(c.Resources.Claims) > 0 {
 			return fmt.Errorf("container %s references resource claims; the claim is placement's", c.Name)
 		}
 		for name := range c.Resources.Requests {
 			if strings.Contains(string(name), "/") {
-				return fmt.Errorf("container %s requests extended resource %s; accelerators come from the claim", c.Name, name)
+				return fmt.Errorf("container %s requests extended resource %s; accelerators are set by the scheduler", c.Name, name)
 			}
 		}
 		for name := range c.Resources.Limits {
 			if strings.Contains(string(name), "/") {
-				return fmt.Errorf("container %s limits extended resource %s; accelerators come from the claim", c.Name, name)
+				return fmt.Errorf("container %s limits extended resource %s; accelerators are set by the scheduler", c.Name, name)
 			}
 		}
 		for _, env := range c.Env {
@@ -214,16 +222,12 @@ func validateTemplate(worker *openrlv1alpha1.Workload) error {
 			}
 		}
 	}
-	if !found {
-		return fmt.Errorf("template has no container named %q (spec.workerContainerName)", workerName)
-	}
 	return nil
 }
 
 // renderPod builds the worker pod: the spec's inline template for everything
 // knowable before placement, the controller's stamps for everything
-// placement decided. The template was already validated at the top of
-// place(), the only path here.
+// placement decided. Reconcile has validated the template.
 func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, useTemplate bool, prefs []placement.NodePreference) (*corev1.Pod, error) {
 	pod, err := r.basePod(worker, podName, prefs)
 	if err != nil {
@@ -231,8 +235,6 @@ func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName,
 	}
 	if useTemplate {
 		attachClaimTemplate(pod, worker, claimName)
-		delete(pod.Labels, LabelClaim)
-		attachKueueMetadata(pod, worker)
 	} else {
 		attachClaim(pod, worker, claimName)
 		attachTimeSliceGroup(pod, worker, claimName)
@@ -266,6 +268,21 @@ func (r *WorkloadReconciler) basePod(worker *openrlv1alpha1.Workload, podName st
 	// Labels carry sanitized identities, env vars carry the full ones.
 	pod.Labels[LabelWorker] = sanitizeLabel(worker.Name)
 	pod.Labels[LabelRole] = string(worker.Spec.Role)
+	delete(pod.Labels, LabelClaim)
+	// Queue and gang identity always come from the immutable Workload spec.
+	delete(pod.Labels, kueueQueueLabel)
+	delete(pod.Labels, kueuePodGroupLabel)
+	delete(pod.Annotations, kueuePodGroupTotalCountAnno)
+	delete(pod.Annotations, kueuePodGroupRetriableAnno)
+	attachKueueMetadata(pod, worker)
+	if r.GPUResource != "" && worker.Spec.QueueName != "" {
+		// Fail closed if Kueue's pod webhook skips this namespace. Only
+		// Kueue removes the admission gate, after reserving team quota.
+		gate := corev1.PodSchedulingGate{Name: "kueue.x-k8s.io/admission"}
+		if !slices.Contains(pod.Spec.SchedulingGates, gate) {
+			pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, gate)
+		}
+	}
 
 	// Constraining the pod is what constrains where its claim can land.
 	// Two ORed terms, because a node selector cannot say "or unlabeled":
@@ -311,6 +328,44 @@ func (r *WorkloadReconciler) basePod(worker *openrlv1alpha1.Workload, podName st
 		return nil, fmt.Errorf("set owner of pod %s: %w", podName, err)
 	}
 	return pod, nil
+}
+
+// Device-plugin resources are indivisible. Set both fields explicitly so
+// Kueue and kube-scheduler see the same count before any defaulting.
+func requestDevices(c *corev1.Container, name corev1.ResourceName, count int) {
+	if c.Resources.Requests == nil {
+		c.Resources.Requests = corev1.ResourceList{}
+	}
+	if c.Resources.Limits == nil {
+		c.Resources.Limits = corev1.ResourceList{}
+	}
+	quantity := *resource.NewQuantity(int64(count), resource.DecimalSI)
+	c.Resources.Requests[name] = quantity
+	c.Resources.Limits[name] = quantity
+}
+
+// attachPluginGPU asks for whole devices on just the worker container.
+// A device plugin advertises a count, so enforce the estimator's per-device
+// memory floor via node affinity on both alternatives for the worker role.
+func (r *WorkloadReconciler) attachPluginGPU(pod *corev1.Pod, worker *openrlv1alpha1.Workload, request placement.Request) {
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name == workerContainerName(worker) {
+			requestDevices(c, r.GPUResource, max(1, request.Devices))
+			break
+		}
+	}
+	// Gt is strict. Subtract one byte before converting to MiB so an
+	// exact fit is accepted and a fractional MiB rounds up.
+	floor := corev1.NodeSelectorRequirement{
+		Key:      r.GPUMemoryLabel,
+		Operator: corev1.NodeSelectorOpGt,
+		Values:   []string{strconv.FormatInt((request.Memory-1)/(1<<20), 10)},
+	}
+	terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	for i := range terms {
+		terms[i].MatchExpressions = append(terms[i].MatchExpressions, floor)
+	}
 }
 
 // preferredTerms renders the tight-fit rungs as weighted scheduling terms.

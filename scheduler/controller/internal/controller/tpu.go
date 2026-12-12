@@ -109,7 +109,6 @@ func tpuTopologyChips(topology string) (int, bool) {
 func (r *WorkloadReconciler) placeTPU(ctx context.Context, worker *openrlv1alpha1.Workload, request placement.Request, fleet *placement.Fleet) (ctrl.Result, error) {
 	scope := &placementScope{worker: worker, request: request, fleet: fleet, podName: workerPodName(worker)}
 	for _, phase := range []placementPhase{
-		r.validatePlacement,
 		r.resolvePlacementPod,
 		r.ensureTPUPod,
 		r.reportPlacement,
@@ -149,11 +148,7 @@ func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementS
 	if err := r.submitPod(ctx, scope.worker, scope.podName, pod, err); err != nil {
 		return placementPhaseResult{}, err
 	}
-	return placementPhaseResult{done: true}, r.patchStatus(ctx, scope.worker, func(status *openrlv1alpha1.WorkloadStatus) {
-		status.Phase = openrlv1alpha1.PhasePlacing
-		status.PodName = scope.podName
-		status.Reason = "PodCreated"
-	})
+	return placementPhaseResult{done: true}, r.markPodCreated(ctx, scope.worker, scope.podName)
 }
 
 // tpuShape is the smallest TPU node that holds the request's accelerator and
@@ -223,21 +218,13 @@ func attachTPUChips(pod *corev1.Pod, worker *openrlv1alpha1.Workload, shape *pla
 	if reqChips <= 0 {
 		reqChips = shape.DeviceCount
 	}
-	chips := *resource.NewQuantity(int64(reqChips), resource.DecimalSI)
 	name := workerContainerName(worker)
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
 		if c.Name != name {
 			continue
 		}
-		if c.Resources.Requests == nil {
-			c.Resources.Requests = corev1.ResourceList{}
-		}
-		if c.Resources.Limits == nil {
-			c.Resources.Limits = corev1.ResourceList{}
-		}
-		c.Resources.Requests[TPUResource] = chips
-		c.Resources.Limits[TPUResource] = chips
+		requestDevices(c, TPUResource, reqChips)
 		if _, hasMemLimit := c.Resources.Limits[corev1.ResourceMemory]; !hasMemLimit {
 			if avail := tpuAvailableHostBytes(shape); avail > 0 && avail >= c.Resources.Requests.Memory().Value() {
 				c.Resources.Limits[corev1.ResourceMemory] = *resource.NewQuantity(avail, resource.BinarySI)
