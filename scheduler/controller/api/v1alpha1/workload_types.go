@@ -65,8 +65,8 @@ const (
 )
 
 // AcceleratorType is the kind of device a workload runs on, and a workload
-// lands only on nodes of its type. A GPU workload gets a DRA claim; a TPU
-// workload's pod requests a whole node from GKE's TPU device plugin.
+// lands only on nodes of its type. GPUs use DRA or a configured device
+// plugin. TPU pods request a whole node from GKE's TPU device plugin.
 // +kubebuilder:validation:Enum=GPU;TPU
 type AcceleratorType string
 
@@ -144,8 +144,8 @@ type WorkloadSpec struct {
 
 	// QueueName routes this exclusive workload's pod through a cluster queue
 	// (e.g. a Kueue LocalQueue via kueue.x-k8s.io/queue-name) onto nodes
-	// explicitly labeled openrl.io/kueue=true. Exclusive workloads use DRA
-	// ResourceClaimTemplates, which Kueue DRA accounts natively. Leave unset
+	// explicitly labeled openrl.io/kueue=true. The scheduler requests GPUs via
+	// a device-plugin extended resource or DRA ResourceClaimTemplate. Leave unset
 	// for non-queued workloads (including shared FFT), which exclude
 	// openrl.io/kueue=true nodes.
 	// +optional
@@ -209,8 +209,7 @@ type WorkloadStatus struct {
 	// PodName is the worker pod, once created.
 	PodName string `json:"podName,omitempty"`
 
-	// NodeName is set only once the claim's allocation is observed. Until then
-	// the node is genuinely unknown.
+	// NodeName comes from the pod binding or an observed DRA allocation.
 	NodeName string `json:"nodeName,omitempty"`
 
 	// GPUUUIDs are the UUIDs of the claim's allocated devices, which GPU
