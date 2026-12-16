@@ -221,4 +221,5 @@ markers = [
     "fft: full fine-tuning E2E scenarios",
     "multi_tenant: concurrent multi-tenant E2E scenarios",
     "slow: longer nightly E2E scenarios",
+    "kueue: opt-in Kueue quota-sharing and preemption E2E tests (requires kubectl and Kueue)",
 ]
