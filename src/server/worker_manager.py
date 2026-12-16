@@ -145,6 +145,10 @@ def worker_args(runtime: str, role: str, is_lora: bool) -> list[str]:
 # -- managers ----------------------------------------------------------------------
 
 
+class WorkloadFailedError(RuntimeError):
+  """Raised when a non-shared Workload is already Failed and must not be replaced."""
+
+
 class WorkerManager(Protocol):
   def ensure(self, model_id: str, role: str) -> None:
     """Make sure the runtime serving this model's trainer or sampler exists. Idempotent."""
@@ -173,6 +177,10 @@ class WorkerManager(Protocol):
     launcher's own reason, node and pod state), and `workload`, `node` and
     `age_seconds` where the launcher knows them."""
     ...
+
+  def workers(self) -> list[dict[str, Any]]: ...
+
+  def delete_workload(self, name: str) -> None: ...
 
 
 class LocalWorkerManager:
@@ -283,6 +291,12 @@ class LocalWorkerManager:
           }
         )
       return workers
+
+  def workers(self) -> list[dict[str, Any]]:
+    return []
+
+  def delete_workload(self, name: str) -> None:
+    pass
 
 
 def python_command(extras: list[str], module: str, args: list[str]) -> list[str]:

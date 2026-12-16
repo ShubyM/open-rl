@@ -43,7 +43,17 @@ from server.sampling_store import SamplingStore, decode_topk_rows
 from server.session_registry import SessionRegistry
 from server.store import get_state_store, get_store
 from server.vllm_options import MAX_TOPK_SAMPLE_LOGPROBS, max_topk_sample_logprobs, split_stop
-from server.worker_manager import LocalWorkerManager, WorkerManager, create_worker_manager, default_metadata, owner_id, owner_of, runtime_of
+from server.worker_manager import (
+  FAILED,
+  LocalWorkerManager,
+  WorkerManager,
+  WorkloadFailedError,
+  create_worker_manager,
+  default_metadata,
+  owner_id,
+  owner_of,
+  runtime_of,
+)
 from training import commands
 from training.commands import Command
 from training.types import (
@@ -70,6 +80,9 @@ RECONCILE_CONCURRENCY = 4
 # session cannot attach between the reaper deciding an owner is unused and
 # deleting its workers. In-process, which is why there is one API server replica.
 owner_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+FAILED_WORKER_SWEEP_INTERVAL_SEC = 5.0
+PENDING_TRAIN_PREFIX = "open_rl:pending_train:"
+PENDING_TRAIN_TTL_SECONDS = 24 * 3600
 
 
 async def bind_session(session_id: str | None, model_id: str) -> None:
@@ -755,6 +768,9 @@ async def enqueue(command: Command) -> str:
 
   active_set_id = await _resolve_active_set_id(command.model_id)
   carrier[commands.ENQUEUED_AT_KEY] = str(time.time())
+  if worker_manager is not None:
+    owner = await asyncio.to_thread(owner_of, command.model_id)
+    await state.set_value(f"{PENDING_TRAIN_PREFIX}{owner}:{command.request_id}", "1", ttl_seconds=PENDING_TRAIN_TTL_SECONDS)
   await store.put_request(commands.wire(command.model_copy(update={"trace_context": carrier})), active_set_id=active_set_id)
   run_records.enqueued(command.model_id)
   # One line per training request so a request that never reaches a worker can
@@ -805,7 +821,9 @@ async def ensure_sampler_launched(model_id: str) -> None:
       await asyncio.to_thread(worker_manager.ensure, model_id, "sampler")
     except Exception as exc:
       traceback.print_exc()
-      raise HTTPException(status_code=500, detail=f"Could not start the sampler: {exc}") from exc
+      # 410 stops Tinker from retrying a permanently Failed gang/exclusive sampler for 5 minutes.
+      status = 410 if isinstance(exc, WorkloadFailedError) else 500
+      raise HTTPException(status_code=status, detail=f"Could not start the sampler: {exc}") from exc
 
 
 def check_sampler_backend() -> None:
@@ -897,14 +915,44 @@ def translate_future_result(result: dict) -> dict:
   return result
 
 
-async def every_interval(step) -> None:
-  """Runs `step` every SESSION_REAP_INTERVAL_SEC. A failed step is retried next time."""
+async def every_interval(step, interval: float = SESSION_REAP_INTERVAL_SEC) -> None:
+  """Runs `step` every `interval` seconds. A failed step is retried next time."""
   while True:
-    await asyncio.sleep(SESSION_REAP_INTERVAL_SEC)
+    await asyncio.sleep(interval)
     try:
       await step()
     except Exception:
       traceback.print_exc()
+
+
+async def sweep_failed_workers() -> None:
+  """Fails pending requests for Failed trainers and sampler pools, then deletes Failed shared LoRA Workloads."""
+  if worker_manager is None:
+    return
+  failed_owners = {w["owner"] for w in await asyncio.to_thread(worker_manager.workers) if w.get("owner") and w.get("state") == FAILED}
+  for owner in failed_owners:
+    async with owner_locks[owner]:
+      group = await asyncio.to_thread(worker_manager.inspect_owner, owner)
+      trainers = [w for w in group if w.get("role") == "trainer" and w.get("state") == FAILED]
+      if trainers:
+        prefix = f"{PENDING_TRAIN_PREFIX}{owner}:"
+        keys = list(await state.scan_values(prefix))
+        msg = f"Trainer worker failed ({trainers[0].get('detail') or 'worker failed'}); resume from your last checkpoint"
+        payload = {"type": "RequestFailedResponse", "error_message": msg, "category": "server"}
+        for key in keys:
+          await store.set_result(key.removeprefix(prefix), payload)
+        await state.delete_values(*keys)
+      samplers = [w for w in group if w.get("role") == "sampler"]
+      if samplers and all(w.get("state") == FAILED for w in samplers) and get_sampler_backend() == "vllm":
+        msg = f"Sampler worker failed ({samplers[0].get('detail') or 'worker failed'}); resume from your last checkpoint"
+        sampling, pool = SamplingStore(store.redis), pool_name(samplers[0]["model_id"])
+        if await sampling.fail_pool(pool, {"type": "RequestFailedResponse", "error_message": msg, "category": "server"}):
+          await sampling.delete_if_empty(pool)
+      for w in group:
+        if w.get("state") == FAILED and (name := w.get("workload")):
+          meta = await get_model_metadata(state, w["model_id"])
+          if meta is None or meta.shares_runtime():
+            await asyncio.to_thread(worker_manager.delete_workload, name)
 
 
 async def reap_dead_sessions():
@@ -1013,6 +1061,7 @@ async def lifespan(_: FastAPI):
         await asyncio.to_thread(worker.load_base_model, base_model)
       task = asyncio.create_task(training_requests_processor.run_training_requests_processor(worker))
   reap_task = asyncio.create_task(reap_dead_sessions()) if worker_manager is not None else None
+  sweep_task = asyncio.create_task(every_interval(sweep_failed_workers, FAILED_WORKER_SWEEP_INTERVAL_SEC)) if worker_manager is not None else None
   pool_tasks = []
   if get_sampler_backend() == "vllm":
     # Separate tasks, so a reconcile stuck in an ensure never holds up the deadline sweep.
@@ -1020,7 +1069,7 @@ async def lifespan(_: FastAPI):
   try:
     yield
   finally:
-    for background in (reap_task, *pool_tasks):
+    for background in (reap_task, sweep_task, *pool_tasks):
       if background is not None:
         background.cancel()
     if task is not None:
@@ -1354,7 +1403,9 @@ async def retrieve_future(req: RetrieveFutureRequest, accept: str = Header(defau
   if result is None:
     return JSONResponse(status_code=400, content={"type": "RequestFailedResponse", "error_message": "Future not found"})
   if isinstance(result, dict) and result.get("type") == "RequestFailedResponse":
-    return JSONResponse(status_code=400, content=result)
+    # Tinker treats HTTP 200 with "error" as terminal RequestFailedError with zero retries (HTTP 400 retries 3 times).
+    msg = result.get("error") or result.get("error_message") or "Request failed"
+    return JSONResponse(status_code=200, content={**result, "error": msg, "error_message": msg, "category": result.get("category", "server")})
   if isinstance(result, dict):
     if proto_codec.PROTO_CONTENT_TYPE in accept:
       encoded = proto_codec.encode_future_result(result)
@@ -1410,7 +1461,14 @@ async def save_weights_for_sampler(req: SaveWeightsForSamplerRequest):
   queue so the sampler always sees weights saved after prior training requests.
   """
   model_id = req.model_id
-  await ensure_sampler_launched(model_id)
+  try:
+    await ensure_sampler_launched(model_id)
+  except HTTPException as exc:
+    if exc.status_code != 410:
+      raise
+    req_id = new_request_id()
+    await store.set_result(req_id, {"type": "RequestFailedResponse", "error_message": str(exc.detail)})
+    return {"request_id": req_id}
   # The client's counter is 0-based; `or` would treat the first save's seq_id
   # of 0 as missing and mint a timestamp id instead.
   seq_id = req.sampling_session_seq_id

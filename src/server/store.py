@@ -35,7 +35,7 @@ class RequestStore(ABC):
 
   @abstractmethod
   async def set_result(self, req_id: str, result: dict[str, Any]) -> None:
-    """Resolve a future by its request ID."""
+    """Resolve a future by its request ID if it has no result yet (first writer wins)."""
     pass
 
   @abstractmethod
@@ -115,8 +115,9 @@ class InMemoryStore(RequestStore):
     if result.get("status") == "pending":
       return
     async with self.futures_cv:
-      self.futures_store[req_id] = result
-      self.futures_cv.notify_all()
+      if req_id not in self.futures_store:
+        self.futures_store[req_id] = result
+        self.futures_cv.notify_all()
 
   async def get_result(self, req_id: str, timeout: float) -> dict[str, Any] | None:
     async with self.futures_cv:
@@ -222,13 +223,17 @@ class RedisStore(RequestStore):
   async def set_result(self, req_id: str, result: dict[str, Any]) -> None:
     if result.get("status") == "pending":
       return
-    key = f"open_rl:future:{req_id}"
-    # Keep the list format for existing workers, with one result per request.
-    async with self.redis.pipeline(transaction=True) as pipeline:
-      pipeline.rpush(key, json.dumps(result))
-      pipeline.ltrim(key, -1, -1)
-      pipeline.expire(key, 300)
-      await pipeline.execute()
+    key, payload = f"open_rl:future:{req_id}", json.dumps(result)
+
+    # First writer wins (matches SamplingStore) so a sweep never clobbers a completed result and vice versa.
+    async def save(pipe) -> None:
+      if await pipe.lindex(key, -1):
+        return
+      pipe.multi()
+      pipe.rpush(key, payload)
+      pipe.expire(key, 300)
+
+    await self.redis.transaction(save, key)
 
   async def get_result(self, req_id: str, timeout: float) -> dict[str, Any] | None:
     key = f"open_rl:future:{req_id}"

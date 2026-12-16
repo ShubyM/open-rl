@@ -54,3 +54,9 @@ class SamplingStoreTest(RedisTestCase):
     self.assertEqual(await self.store.pinned_revisions(self.pool), {"/ckpt/r1", "/ckpt/r2"})
     await self.store.set_result(r1_again, {"type": "sample"})
     self.assertEqual(await self.store.pinned_revisions(self.pool), {"/ckpt/r2"})
+
+  async def test_fail_pool_clears_stream_and_unpins_revisions(self) -> None:
+    for rev in ("/ckpt/r1", "/ckpt/r2"):
+      await self.store.accept(self.record(rev))
+    failed = await self.store.fail_pool(self.pool, {"type": "RequestFailedResponse", "error_message": "preempted"})
+    self.assertEqual((failed, await self.pending(), await self.store.pinned_revisions(self.pool)), (2, {}, set()))

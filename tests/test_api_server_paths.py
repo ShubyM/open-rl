@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from server import api_server
 from server.store import InMemoryStateStore, InMemoryStore
 from server.worker_manager import LocalWorkerManager
+from tests.api_client import asgi_client
 from tests.test_session_lifecycle import RuntimeManager
 from training import commands
 
@@ -930,6 +931,48 @@ class TrainerBackendTest(ApiServerTest):
     lora_fp8 = self.post("create_model", {"base_model": "m", "user_metadata": {"openrl.sampler_dtype": "fp8"}})
     self.assertEqual(lora_fp8.status_code, 400)
     self.assertIn("LoRA", lora_fp8.json()["error"])
+
+
+class PreemptionSweepTest(unittest.IsolatedAsyncioTestCase):
+  async def test_sweep_fails_pending_trainer_preserves_done_and_deletes_shared_only(self) -> None:
+    from server.worker_manager import FAILED, owner_id
+
+    store, state = InMemoryStore(), InMemoryStateStore()
+    deleted, rows = [], []
+
+    class Manager(RuntimeManager):
+      def workers(self):
+        return list(rows)
+
+      def inspect_owner(self, owner):
+        return [r for r in rows if r["owner"] == owner]
+
+      def delete_workload(self, name):
+        assert req_shared in store.futures_store
+        deleted.append(name)
+
+    with (
+      patch.object(api_server, "store", store),
+      patch.object(api_server, "state", state),
+      patch("server.worker_manager.get_state_store", return_value=state),
+      patch.object(api_server, "worker_manager", Manager()),
+    ):
+      async with asgi_client() as client:
+        excl = (await client.post("/api/v1/create_model", json={"base_model": "m", "user_metadata": {"openrl.exclusive": True}})).json()["request_id"]
+        shared = (await client.post("/api/v1/create_model", json={"base_model": "m"})).json()["request_id"]
+        req_excl = (await client.post("/api/v1/optim_step", json={"model_id": excl, "adam_params": {"learning_rate": 1e-4}})).json()["request_id"]
+        req_done = (await client.post("/api/v1/optim_step", json={"model_id": excl, "adam_params": {"learning_rate": 1e-4}})).json()["request_id"]
+        req_shared = (await client.post("/api/v1/optim_step", json={"model_id": shared, "adam_params": {"learning_rate": 1e-4}})).json()["request_id"]
+        await store.set_result(req_done, {"type": "optim_step", "metrics": {}})
+        rows[:] = [
+          {"owner": excl, "model_id": excl, "role": "trainer", "state": FAILED, "detail": "Preempted", "workload": "wl-excl"},
+          {"owner": owner_id("m"), "model_id": "m", "role": "trainer", "state": FAILED, "detail": "Preempted", "workload": "wl-shared"},
+        ]
+        await api_server.sweep_failed_workers()
+        res = await client.post("/api/v1/retrieve_future", json={"request_id": req_excl})
+        self.assertEqual((res.status_code, res.json()["type"], res.json()["category"]), (200, "RequestFailedResponse", "server"))
+        self.assertEqual((await client.post("/api/v1/retrieve_future", json={"request_id": req_done})).json()["type"], "optim_step")
+        self.assertEqual(deleted, ["wl-shared"])
 
 
 if __name__ == "__main__":

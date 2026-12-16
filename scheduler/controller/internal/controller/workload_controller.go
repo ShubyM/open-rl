@@ -172,6 +172,42 @@ func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv
 		return ctrl.Result{}, err
 	}
 
+	// Stateful trainers cannot restart on blank weights, and PodGroup members
+	// (retriable-in-group=false) cannot rejoin once lost, even before binding.
+	if worker.Spec.Role == openrlv1alpha1.RoleTrainer || worker.Spec.PodGroup != "" {
+		needsConfirm := pod == nil && ((worker.Status.Phase == openrlv1alpha1.PhaseFailed && (worker.Status.NodeName != "" || worker.Status.ClaimName != "")) ||
+			(worker.Status.Phase != openrlv1alpha1.PhaseFailed && lostPodReason(worker, nil) != ""))
+		if needsConfirm {
+			// findPod reads the cached informer; confirm NotFound against the API server before failing or clearing.
+			if live, err := r.readPod(ctx, r.fleetReader(), podName); err != nil {
+				return ctrl.Result{}, err
+			} else if live != nil {
+				return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+			}
+		}
+		if worker.Status.Phase == openrlv1alpha1.PhaseFailed {
+			if pod == nil && (worker.Status.NodeName != "" || worker.Status.ClaimName != "") {
+				return ctrl.Result{}, r.patchStatus(ctx, worker, func(s *openrlv1alpha1.WorkloadStatus) {
+					s.ClaimName, s.NodeName, s.GPUUUIDs = "", "", nil
+				})
+			}
+			return ctrl.Result{}, nil
+		}
+		if reason := lostPodReason(worker, pod); reason != "" {
+			if pod != nil {
+				return ctrl.Result{}, r.fail(ctx, worker, "Preempted", reason)
+			}
+			if r.Recorder != nil {
+				r.Recorder.Event(worker, corev1.EventTypeWarning, "Preempted", reason)
+			}
+			return ctrl.Result{}, r.patchStatus(ctx, worker, func(s *openrlv1alpha1.WorkloadStatus) {
+				s.Phase, s.Reason = openrlv1alpha1.PhaseFailed, reason
+				s.ClaimName, s.NodeName, s.GPUUUIDs = "", "", nil
+				setCondition(s, metav1.ConditionFalse, "Preempted", reason)
+			})
+		}
+	}
+
 	templateName := claimNameFor(worker)
 	if pod == nil {
 		var existing resourcev1.ResourceClaimTemplate
@@ -854,10 +890,14 @@ func (r *WorkloadReconciler) submitPod(ctx context.Context, worker *openrlv1alph
 	return nil
 }
 
-// findPod returns the worker's pod, or nil if it has none.
+// findPod returns the worker's pod from the cached client, or nil if it has none.
 func (r *WorkloadReconciler) findPod(ctx context.Context, podName string) (*corev1.Pod, error) {
+	return r.readPod(ctx, r.Client, podName)
+}
+
+func (r *WorkloadReconciler) readPod(ctx context.Context, reader client.Reader, podName string) (*corev1.Pod, error) {
 	var pod corev1.Pod
-	err := r.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: podName}, &pod)
+	err := reader.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: podName}, &pod)
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
@@ -967,6 +1007,27 @@ func (r *WorkloadReconciler) fail(ctx context.Context, worker *openrlv1alpha1.Wo
 		status.Phase, status.Reason = openrlv1alpha1.PhaseFailed, message
 		setCondition(status, metav1.ConditionFalse, reason, message)
 	})
+}
+
+func lostPodReason(worker *openrlv1alpha1.Workload, pod *corev1.Pod) string {
+	if pod != nil {
+		for _, c := range pod.Status.Conditions {
+			if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
+				if c.Message != "" {
+					return fmt.Sprintf("%s: %s", c.Reason, c.Message)
+				}
+				if c.Reason != "" {
+					return c.Reason
+				}
+				return string(corev1.DisruptionTarget)
+			}
+		}
+	}
+	nonRetriable := worker.Status.PlacedAt != nil || (worker.Spec.PodGroup != "" && worker.Status.PodName != "")
+	if nonRetriable && (pod == nil || !pod.DeletionTimestamp.IsZero()) {
+		return "worker pod was preempted or deleted"
+	}
+	return ""
 }
 
 // expired reports whether this worker has been waiting past the point where

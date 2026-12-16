@@ -293,6 +293,10 @@ class SamplingStore:
         failed += await self.set_result(entry_record(entry_id, fields), result)
     return failed
 
+  async def fail_pool(self, pool: str, result: dict[str, Any]) -> int:
+    """Saves `result` for every pending request in `pool`. Returns how many."""
+    return sum([int(await self.set_result(entry_record(eid, f), result)) async for eid, f in self.entries(stream_key(pool))])
+
   async def delete_if_empty(self, pool: str) -> bool:
     """Deletes the pool's stream when nothing is pending in it, since set_result's XDEL leaves the empty stream behind
     and Redis never evicts it. Watching the stream keeps a request accepted meanwhile. Returns whether it deleted."""

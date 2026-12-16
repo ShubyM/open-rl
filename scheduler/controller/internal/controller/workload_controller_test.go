@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1578,15 +1579,14 @@ func TestExclusiveWorkloadUsesClaimTemplateAndStampsKueuePodGroup(t *testing.T) 
 		t.Fatalf("after claim status populated: status = %+v, want ClaimName=%q, NodeName=%s, ReleasedAt=nil", placedAfter, genClaim, testNode)
 	}
 
-	// If the placed pod disappears, creating a replacement pod must clear the
-	// old placement identity and close the previous placement interval.
+	// Deleting a placed gang trainer fails it without respawning and closes its placement interval.
 	if err := r.Delete(context.Background(), getPod(t, r, "orw-"+trainer.Name)); err != nil {
 		t.Fatal(err)
 	}
 	runReconcile(t, r, trainer.Name)
-	replaced := getWorker(t, r, trainer.Name).Status
-	if replaced.ClaimName != "" || replaced.NodeName != "" || replaced.ReleasedAt == nil {
-		t.Fatalf("replacement pod status = %+v, want cleared ClaimName/NodeName and ReleasedAt set", replaced)
+	lost := getWorker(t, r, trainer.Name).Status
+	if lost.Phase != openrlv1alpha1.PhaseFailed || lost.ClaimName != "" || lost.NodeName != "" || lost.ReleasedAt == nil || getPod(t, r, "orw-"+trainer.Name) != nil {
+		t.Fatalf("lost pod status = %+v, want Failed without respawn and cleared placement", lost)
 	}
 
 	// Teardown deletes Pod and ResourceClaimTemplate cleanly.
@@ -1598,6 +1598,91 @@ func TestExclusiveWorkloadUsesClaimTemplateAndStampsKueuePodGroup(t *testing.T) 
 	var gone resourcev1.ResourceClaimTemplate
 	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: tmplName}, &gone); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ResourceClaimTemplate %s deleted on teardown, got err=%v", tmplName, err)
+	}
+}
+
+func TestExclusivePreemptionLifecycle(t *testing.T) {
+	ctx := context.Background()
+	setup := func(w *openrlv1alpha1.Workload, bind bool) (*WorkloadReconciler, *record.FakeRecorder, *corev1.Pod) {
+		w.Spec.Exclusive, w.Spec.QueueName = true, "openrl-lq"
+		nodes := enabledNode()
+		nodes[0].(*corev1.Node).Labels[NodeLabelKueue] = "true"
+		r, rec := newReconciler(t, append(nodes, w)...), record.NewFakeRecorder(10)
+		r.Recorder = rec
+		settle(t, r, w.Name)
+		pod := getPod(t, r, "orw-"+w.Name)
+		if bind {
+			pod.Spec.NodeName = testNode
+			if err := r.Update(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			pod = getPod(t, r, "orw-"+w.Name)
+			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}
+			if err := r.Status().Update(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			runReconcile(t, r, w.Name)
+		}
+		return r, rec, getPod(t, r, "orw-"+w.Name)
+	}
+
+	// Preempted trainer fails once on DisruptionTarget (no duplicate events) and never respawns.
+	tr := trainerWorker("tr", "m")
+	r, rec, pod := setup(tr, true)
+	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "PreemptedByKueue"})
+	_ = r.Status().Update(ctx, pod)
+	runReconcile(t, r, "tr")
+	runReconcile(t, r, "tr")
+	if st := getWorker(t, r, "tr").Status; st.NodeName == "" || st.ReleasedAt != nil {
+		t.Fatalf("placement cleared while disrupted pod still exists: st=%+v", st)
+	}
+	_ = r.Delete(ctx, pod)
+	runReconcile(t, r, "tr")
+	if st := getWorker(t, r, "tr").Status; st.Phase != openrlv1alpha1.PhaseFailed || st.Reason != "PreemptedByKueue" || st.ReleasedAt == nil || len(rec.Events) != 1 || getPod(t, r, "orw-tr") != nil {
+		t.Fatalf("trainer preemption mismatch: st=%+v events=%d pod=%v", st, len(rec.Events), getPod(t, r, "orw-tr"))
+	}
+
+	// Pre-bind gang member lost before placement fails without respawning into a dead PodGroup.
+	gs := worker("gs", "m", openrlv1alpha1.RoleSampler, "10Gi")
+	gs.Spec.PodGroup, gs.Spec.PodGroupSize = "gang-m", 2
+	r, _, pod = setup(gs, false)
+	// Stale cached NotFound right after createPod must requeue rather than fail the gang member.
+	r.reader = fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(getWorker(t, r, "gs"), pod.DeepCopy()).Build()
+	_ = r.Delete(ctx, pod)
+	if res := runReconcile(t, r, "gs"); res.RequeueAfter == 0 || getWorker(t, r, "gs").Status.Phase == openrlv1alpha1.PhaseFailed {
+		t.Fatalf("stale cached NotFound failed gang sampler: res=%+v st=%+v", res, getWorker(t, r, "gs").Status)
+	}
+	r.reader = nil
+	runReconcile(t, r, "gs")
+	if st := getWorker(t, r, "gs").Status; st.Phase != openrlv1alpha1.PhaseFailed || getPod(t, r, "orw-gs") != nil {
+		t.Fatalf("pre-bind gang sampler respawned: st=%+v", st)
+	}
+
+	// PodFailed keeps its reason while terminating, emits no Preempted event, and clears placement on delete.
+	oom := trainerWorker("oom", "m")
+	r, rec, pod = setup(oom, true)
+	pod.Status.Phase = corev1.PodFailed
+	_ = r.Status().Update(ctx, pod)
+	runReconcile(t, r, "oom")
+	pod = getPod(t, r, "orw-oom")
+	pod.Finalizers = []string{"test/hold"}
+	_ = r.Update(ctx, pod)
+	_ = r.Delete(ctx, pod)
+	runReconcile(t, r, "oom")
+	pod = getPod(t, r, "orw-oom")
+	pod.Finalizers = nil
+	_ = r.Update(ctx, pod)
+	runReconcile(t, r, "oom")
+	if st := getWorker(t, r, "oom").Status; st.Reason != "PodFailed" || st.NodeName != "" || st.ReleasedAt == nil || len(rec.Events) != 0 {
+		t.Fatalf("PodFailed mismatch: st=%+v events=%d", st, len(rec.Events))
+	}
+
+	// Stateless standalone sampler still respawns.
+	r, _, pod = setup(worker("ev", "m", openrlv1alpha1.RoleSampler, "10Gi"), true)
+	_ = r.Delete(ctx, pod)
+	settle(t, r, "ev")
+	if getPod(t, r, "orw-ev") == nil {
+		t.Fatal("standalone sampler did not respawn")
 	}
 }
 

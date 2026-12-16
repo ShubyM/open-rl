@@ -46,7 +46,7 @@ class FakeCustomObjectsApi:
     metadata = dict(self.existing[name]["metadata"])
     if name in self.deleting:
       metadata["deletionTimestamp"] = "2026-09-08T00:00:00Z"
-    return {"metadata": metadata}
+    return {**self.existing[name], "metadata": metadata}
 
   def delete_namespaced_custom_object(self, group: str, version: str, namespace: str, plural: str, name: str) -> dict:
     if name not in self.existing:
@@ -736,6 +736,24 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
 
     self.assertEqual(sleep.call_count, 1)
     self.assertEqual(len(self.api.created), 2)
+
+  def test_ensure_waits_for_failed_shared_workload_and_rejects_failed_exclusive_workload(self) -> None:
+    s = self.store_with("shared", {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "lora"})
+    with patch("server.worker_manager.get_state_store", return_value=s):
+      self.manager.ensure("shared", "trainer")
+      name = self.api.created[0]["metadata"]["name"]
+      self.api.existing[name]["status"] = {"phase": "Failed", "reason": "PreemptedByKueue"}
+      with patch("server.scheduler_worker_manager.time.sleep", side_effect=lambda _: self.api.existing.pop(name, None)):
+        self.manager.ensure("shared", "trainer")
+    self.assertEqual((self.api.deleted, len(self.api.created)), ([], 2))
+
+    excl = self.store_with("job-rl", {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "lora", "exclusive": True, "recipe": "rl"})
+    with patch("server.worker_manager.get_state_store", return_value=excl):
+      self.manager.ensure("job-rl", "trainer")
+      ename = self.api.created[-1]["metadata"]["name"]
+      self.api.existing[ename]["status"] = {"phase": "Failed", "reason": "PreemptedByKueue"}
+      with self.assertRaisesRegex(RuntimeError, "PreemptedByKueue"):
+        self.manager.ensure("job-rl", "trainer")
 
   def test_create_worker_manager_selects_scheduler_mode(self) -> None:
     from server.worker_manager import create_worker_manager

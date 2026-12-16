@@ -105,6 +105,11 @@ class RedisFutureTest(unittest.IsolatedAsyncioTestCase):
     await self.store.set_result("req-1", {"status": "pending"})
     self.assertEqual((await self.store.get_result("req-1", timeout=0.3))["type"], "try_again")
 
+  async def test_set_result_keeps_existing_result(self) -> None:
+    await self.store.set_result("req-1", {"type": "first"})
+    await self.store.set_result("req-1", {"type": "second"})
+    self.assertEqual(await self.store.get_result("req-1", timeout=0.5), {"type": "first"})
+
   async def test_get_requests_rotates_between_tenants(self) -> None:
     for i in range(3):
       await self.store.put_request({"model_id": "tenant-a", "request_id": f"a{i}"}, active_set_id="base-1")

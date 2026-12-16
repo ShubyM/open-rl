@@ -48,6 +48,7 @@ from server.worker_manager import (
   STOPPED,
   TRAINER_MODULE,
   WAITING_FOR_PLACEMENT,
+  WorkloadFailedError,
   base_model_of,
   owner_id,
   runtime_of,
@@ -453,6 +454,7 @@ class SchedulerWorkerManager:
     self.custom_api = custom_api
     self.apps_api, self.networking_api, self.core_api = apps_api, networking_api, core_api
     # The model view may be polled; one read per few seconds is plenty.
+    self._workers_lock = threading.Lock()
     self._workers_cache: tuple[float, list[dict[str, Any]]] | None = None
     self.view_cache_seconds = 5.0
 
@@ -505,26 +507,34 @@ class SchedulerWorkerManager:
     while True:
       try:
         self.custom_api.create_namespaced_custom_object(GROUP, VERSION, self.namespace, PLURAL, workload_body(worker))
+        self._invalidate_workers_cache()
         logger.info("requested %s workload %s (%s, owner %s)", role, worker.name, worker.footprint.accelerator, worker.owner)
         return
       except Exception as exc:
         if getattr(exc, "status", None) != 409:
           raise
       # AlreadyExists is the reuse, unless the old one is still being deleted.
-      if not self.still_deleting(worker.name):
+      if not self.still_deleting(worker.name, shared=worker.meta.shares_runtime()):
         return
       if time.monotonic() > deadline:
         raise RuntimeError(f"workload {worker.name} has been terminating for over three minutes")
       time.sleep(2)
 
-  def still_deleting(self, name: str) -> bool:
+  def still_deleting(self, name: str, *, shared: bool = False) -> bool:
     try:
       workload = self.custom_api.get_namespaced_custom_object(GROUP, VERSION, self.namespace, PLURAL, name)
     except Exception as exc:
       if getattr(exc, "status", None) == 404:
         return True  # gone since the create failed, so the next create will go through
       raise
-    return bool(workload["metadata"].get("deletionTimestamp"))
+    if workload["metadata"].get("deletionTimestamp"):
+      return True
+    status = workload.get("status") or {}
+    if status.get("phase") == "Failed":
+      if shared:
+        return True  # sweep_failed_workers fails its pending requests before deleting it
+      raise WorkloadFailedError(f"workload {name} failed ({status.get('reason') or 'unknown'}); resume from your last checkpoint")
+    return False
 
   def release(self, model_id: str) -> None:
     try:
@@ -590,6 +600,11 @@ class SchedulerWorkerManager:
     except Exception as exc:
       if getattr(exc, "status", None) != 404:
         raise
+    self._invalidate_workers_cache()
+
+  def _invalidate_workers_cache(self) -> None:
+    with self._workers_lock:
+      self._workers_cache = None
 
   # -- the read-only model view (design 016, section 5.2) ---------------------
 
@@ -598,11 +613,15 @@ class SchedulerWorkerManager:
 
   def workers(self) -> list[dict[str, Any]]:
     now = time.monotonic()
-    if self._workers_cache is not None and now - self._workers_cache[0] < self.view_cache_seconds:
-      return self._workers_cache[1]
-    workers = self.load_workers()
-    self._workers_cache = (now, workers)
-    return workers
+    if (cached := self._workers_cache) is not None and now - cached[0] < self.view_cache_seconds:
+      return cached[1]
+    with self._workers_lock:
+      now = time.monotonic()
+      if (cached := self._workers_cache) is not None and now - cached[0] < self.view_cache_seconds:
+        return cached[1]
+      workers = self.load_workers()
+      self._workers_cache = (now, workers)
+      return workers
 
   def load_workers(self) -> list[dict[str, Any]]:
     """Our Workloads, one entry per worker, in the client vocabulary. The pod
