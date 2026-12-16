@@ -229,7 +229,7 @@ async def run_training(preset: str, metrics_path: Path) -> dict[str, float | str
   # otherwise a fresh LoRA that we'll train through SFT then RL.
   sft_state_name = f"{preset}-sft"
   final_state_name = f"{preset}-final"
-  training_client = await service_client.create_lora_training_client_async(
+  training_client = await service_client.create_lora_training_client(
     base_model=config.model.base_model,
     rank=config.model.rank,
     seed=config.seed,

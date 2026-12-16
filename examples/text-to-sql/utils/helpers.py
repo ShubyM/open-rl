@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 from collections.abc import Iterator
 from typing import Any
@@ -15,7 +16,8 @@ Example = dict[str, Any]
 
 async def require_server(service_client: tinker.ServiceClient, base_url: str, expected_model: str | None = None) -> str | None:
   try:
-    capabilities = await service_client.get_server_capabilities_async()
+    rest_client = tinker.RestClient(base_url=base_url, api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"))
+    capabilities = await rest_client.get_server_capabilities()
   except Exception as exc:
     raise RuntimeError(
       f"Open-RL server at {base_url} is not reachable.\nStart it with:  make server BASE_MODEL={expected_model or '<model-id>'}"
