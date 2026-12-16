@@ -317,14 +317,14 @@ def dispatcher_body(pool: str, owner: str) -> dict[str, Any]:
     dispatcher["imagePullPolicy"] = pull_policy
   envoy = {
     "name": "envoy",
-    "image": ENVOY_IMAGE,
+    "image": os.getenv("OPEN_RL_ENVOY_IMAGE") or ENVOY_IMAGE,
     "args": ["-c", f"{ROUTER_CONFIG}/envoy.yaml", "--log-level", "warn"],
     "volumeMounts": [{"name": "router", "mountPath": ROUTER_CONFIG}],
     "resources": {"requests": {"cpu": "25m", "memory": "64Mi"}, "limits": {"memory": "1Gi"}},
   }
   epp = {
     "name": "epp",
-    "image": EPP_IMAGE,
+    "image": os.getenv("OPEN_RL_EPP_IMAGE") or EPP_IMAGE,
     "args": [
       *("--endpoint-selector", f"app.kubernetes.io/component=sampler,app.kubernetes.io/instance={pool}"),
       *("--endpoint-target-ports", str(SAMPLER_PORT)),

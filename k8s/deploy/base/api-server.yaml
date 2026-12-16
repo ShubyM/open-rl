@@ -77,6 +77,18 @@ spec:
               name: open-rl-images
               key: dispatcher
               optional: true
+        - name: OPEN_RL_ENVOY_IMAGE
+          valueFrom:
+            configMapKeyRef:
+              name: open-rl-images
+              key: envoy
+              optional: true
+        - name: OPEN_RL_EPP_IMAGE
+          valueFrom:
+            configMapKeyRef:
+              name: open-rl-images
+              key: epp
+              optional: true
         - name: OPEN_RL_TPU_TRAINER_IMAGE
           valueFrom:
             configMapKeyRef:

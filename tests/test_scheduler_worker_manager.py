@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from server import api_server
 from server.estimator import footprint
 from server.model_metadata import TrainingModelMetadata, decode_model_metadata, pool_name
-from server.scheduler_worker_manager import GROUP, PLURAL, VERSION, SchedulerWorkerManager
+from server.scheduler_worker_manager import ENVOY_IMAGE, EPP_IMAGE, GROUP, PLURAL, VERSION, SchedulerWorkerManager, dispatcher_body
 from server.store import InMemoryStateStore, InMemoryStore
 from server.worker_manager import owner_id
 from tests.api_client import asgi_client, post_json
@@ -798,6 +798,29 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
         self.assertEqual(netpol["spec"]["ingress"][0]["ports"], [{"port": 23501}, {"port": 5557}])
         probe_cmd = api.created[0]["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["exec"]["command"][-1]
         self.assertIn("http://127.0.0.1:23501/weight_info", probe_cmd)
+
+  def test_dispatcher_router_images_default_and_override(self) -> None:
+    cases = [
+      ({}, ENVOY_IMAGE, EPP_IMAGE),
+      ({"OPEN_RL_ENVOY_IMAGE": "", "OPEN_RL_EPP_IMAGE": ""}, ENVOY_IMAGE, EPP_IMAGE),
+      (
+        {"OPEN_RL_ENVOY_IMAGE": "mirror.local/envoy:1", "OPEN_RL_EPP_IMAGE": "mirror.local/epp:2"},
+        "mirror.local/envoy:1",
+        "mirror.local/epp:2",
+      ),
+    ]
+    base_env = {k: v for k, v in os.environ.items() if k not in {"OPEN_RL_ENVOY_IMAGE", "OPEN_RL_EPP_IMAGE"}}
+    base_env.setdefault("REDIS_URL", "redis://localhost:6379")
+    for overrides, want_envoy, want_epp in cases:
+      with self.subTest(overrides=overrides), patch.dict(os.environ, {**base_env, **overrides}, clear=True):
+        body = dispatcher_body("pool-1", "owner-1")
+        images = {c["name"]: c["image"] for c in body["spec"]["template"]["spec"]["containers"]}
+        self.assertEqual(images["envoy"], want_envoy)
+        self.assertEqual(images["epp"], want_epp)
+
+    kustomization = (Path(__file__).resolve().parents[1] / "k8s/deploy/base/kustomization.yaml").read_text()
+    self.assertIn(f"- envoy={ENVOY_IMAGE}\n", kustomization)
+    self.assertIn(f"- epp={EPP_IMAGE}\n", kustomization)
 
   def test_base_models_that_clean_to_one_name_get_workers_of_their_own(self) -> None:
     long = "org/" + "m" * 70

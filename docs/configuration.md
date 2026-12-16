@@ -217,6 +217,8 @@ for. On one machine every pool has one replica, in process. See
 | `OPEN_RL_DISPATCH_CONCURRENCY` | `256` | Requests one pool keeps in flight. |
 | `OPEN_RL_SAMPLE_DEADLINE_SECONDS` | `3600` | How long a sampling request waits for a result before it fails. Set it on the API server. Worker pods and pool dispatchers get the same value. |
 | `OPEN_RL_DISPATCHER_IMAGE` | the worker image | Image for each pool's dispatcher container. The release sets it to the API-server image, which carries the dispatcher without the GPU stack and pulls in seconds. |
+| `OPEN_RL_ENVOY_IMAGE` | `docker.io/envoyproxy/envoy:distroless-v1.33.2` | Image for each routed pool's Envoy container. `k8s/deploy/base` sets it through the `open-rl-images` ConfigMap. |
+| `OPEN_RL_EPP_IMAGE` | `ghcr.io/llm-d/llm-d-router-endpoint-picker:v0.11.0` | Image for each routed pool's llm-d endpoint-picker container. `k8s/deploy/base` sets it through the `open-rl-images` ConfigMap. |
 
 ## Default ports
 

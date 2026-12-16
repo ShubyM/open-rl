@@ -3,6 +3,10 @@ images:
     kind: ConfigMap
   - path: data/dispatcher
     kind: ConfigMap
+  - path: data/envoy
+    kind: ConfigMap
+  - path: data/epp
+    kind: ConfigMap
   - path: data/tpu-trainer
     kind: ConfigMap
   - path: data/tpu-torchtitan-trainer
