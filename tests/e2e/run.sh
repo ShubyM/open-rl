@@ -229,13 +229,27 @@ render_manifests() {
 }
 
 deploy() {
-  local t0 dep skip_sa=0 skip_ts=0 ds_list other_ds
+  local t0 dep skip_sa=0 skip_ts=0 ds_list other_ds ts_entry ts_ns ts_img want_img pair
   t0="$(date +%s)"
   if [[ "$NAMESPACE" != "openrl-system" && "$OVERLAY" == "fft" ]]; then
     ds_list="$(kubectl --context "$CONTEXT" get ds -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
     other_ds="$(grep -vE "^(${NAMESPACE}/|e2e-ci-)" <<< "$ds_list" || true)"
     grep -q '/snapshot-agent$' <<< "$other_ds" && skip_sa=1
-    grep -q '/open-rl-accel-timeslicer$' <<< "$other_ds" && skip_ts=1
+    ts_entry="$(grep -m1 '/open-rl-accel-timeslicer$' <<< "$other_ds" || true)"
+    if [[ -n "$ts_entry" ]]; then
+      skip_ts=1
+      ts_ns="${ts_entry%%/*}"
+      ts_img="$(kubectl --context "$CONTEXT" -n "$ts_ns" get ds open-rl-accel-timeslicer -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)"
+      want_img="${UPSTREAM}/server:latest"
+      if [[ ${#IMAGES[@]} -gt 0 ]]; then
+        for pair in "${IMAGES[@]}"; do
+          [[ "$pair" == server=* ]] && want_img="${pair#server=}"
+        done
+      fi
+      if [[ "$ts_img" != "$want_img" ]]; then
+        echo "[e2e] warning: reusing ${ts_entry} (${ts_img:-unknown}) because port 9753 uses hostNetwork; expected ${want_img} (deploy to --namespace ${ts_ns} to test timeslicer changes)" >&2
+      fi
+    fi
   fi
   SKIP_SNAPSHOT_AGENT="$skip_sa" SKIP_TIMESLICER="$skip_ts" render_manifests | kubectl --context "$CONTEXT" apply --server-side --force-conflicts -f -
   for dep in redis-store open-rl-scheduler open-rl-api-server; do
