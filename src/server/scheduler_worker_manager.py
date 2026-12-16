@@ -458,14 +458,14 @@ class SchedulerWorkerManager:
     self._workers_cache: tuple[float, list[dict[str, Any]]] | None = None
     self.view_cache_seconds = 5.0
 
-  def ensure(self, model_id: str, role: str) -> None:
+  def ensure(self, model_id: str, role: str, *, wait_failed: bool = True) -> None:
     worker = describe_worker(model_id, role)
     if worker.routed and worker.is_lora:
       # vLLM's filesystem LoRA resolver exits at startup without its directory, and no adapter may be frozen yet.
       # The API server mounts the shared volume the replicas read it from.
       snapshot_root().mkdir(parents=True, exist_ok=True)
     for index in range(worker.replicas):
-      self.ensure_workload(dataclasses.replace(worker, index=index))
+      self.ensure_workload(dataclasses.replace(worker, index=index), wait_failed=wait_failed)
     if worker.routed:
       self.ensure_dispatcher(worker.pool, worker.owner)
 
@@ -501,7 +501,7 @@ class SchedulerWorkerManager:
         raise
       return False
 
-  def ensure_workload(self, worker: Worker) -> None:
+  def ensure_workload(self, worker: Worker, *, wait_failed: bool = True) -> None:
     role = worker.role
     deadline = time.monotonic() + 180
     while True:
@@ -514,13 +514,13 @@ class SchedulerWorkerManager:
         if getattr(exc, "status", None) != 409:
           raise
       # AlreadyExists is the reuse, unless the old one is still being deleted.
-      if not self.still_deleting(worker.name, shared=worker.meta.shares_runtime()):
+      if not self.still_deleting(worker.name, shared=worker.meta.shares_runtime(), wait_failed=wait_failed):
         return
       if time.monotonic() > deadline:
         raise RuntimeError(f"workload {worker.name} has been terminating for over three minutes")
       time.sleep(2)
 
-  def still_deleting(self, name: str, *, shared: bool = False) -> bool:
+  def still_deleting(self, name: str, *, shared: bool = False, wait_failed: bool = True) -> bool:
     try:
       workload = self.custom_api.get_namespaced_custom_object(GROUP, VERSION, self.namespace, PLURAL, name)
     except Exception as exc:
@@ -531,7 +531,8 @@ class SchedulerWorkerManager:
       return True
     status = workload.get("status") or {}
     if status.get("phase") == "Failed":
-      if shared:
+      self._invalidate_workers_cache()
+      if shared and wait_failed:
         return True  # sweep_failed_workers fails its pending requests before deleting it
       raise WorkloadFailedError(f"workload {name} failed ({status.get('reason') or 'unknown'}); resume from your last checkpoint")
     return False

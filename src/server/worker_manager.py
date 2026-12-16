@@ -146,11 +146,11 @@ def worker_args(runtime: str, role: str, is_lora: bool) -> list[str]:
 
 
 class WorkloadFailedError(RuntimeError):
-  """Raised when a non-shared Workload is already Failed and must not be replaced."""
+  """Raised when an existing Workload is Failed and the caller will not wait for a replacement."""
 
 
 class WorkerManager(Protocol):
-  def ensure(self, model_id: str, role: str) -> None:
+  def ensure(self, model_id: str, role: str, *, wait_failed: bool = True) -> None:
     """Make sure the runtime serving this model's trainer or sampler exists. Idempotent."""
     ...
 
@@ -194,7 +194,7 @@ class LocalWorkerManager:
     self.started: dict[tuple[str, str], float] = {}
     self.lock = threading.Lock()
 
-  def ensure(self, model_id: str, role: str) -> None:
+  def ensure(self, model_id: str, role: str, *, wait_failed: bool = True) -> None:
     if role == "sampler" and os.getenv("SAMPLING_BACKEND", "vllm").lower() != "vllm":
       return
     meta, runtime, is_lora = runtime_of(model_id)

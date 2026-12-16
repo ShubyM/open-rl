@@ -83,6 +83,17 @@ owner_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 FAILED_WORKER_SWEEP_INTERVAL_SEC = 5.0
 PENDING_TRAIN_PREFIX = "open_rl:pending_train:"
 PENDING_TRAIN_TTL_SECONDS = 24 * 3600
+# In-process request_id -> pending key map (one API server replica); the 24h Redis TTL handles restarts.
+pending_train_keys: dict[str, str] = {}
+
+
+async def _clear_pending_train(owner: str, keys: list[str] | None = None) -> None:
+  prefix = f"{PENDING_TRAIN_PREFIX}{owner}:"
+  if keys is None:
+    keys = list(await state.scan_values(prefix))
+  for key in keys:
+    pending_train_keys.pop(key.removeprefix(prefix), None)
+  await state.delete_values(*keys)
 
 
 async def bind_session(session_id: str | None, model_id: str) -> None:
@@ -112,6 +123,7 @@ async def reap_owner(owner: str) -> None:
       await state.delete_values(f"open_rl:trainer_ready:{model}")
       if get_sampler_backend() == "vllm":
         await SamplingStore(store.redis).delete_if_empty(pool_name(model))
+    await _clear_pending_train(owner)
     await session_registry.forget(owner)
 
 
@@ -770,7 +782,9 @@ async def enqueue(command: Command) -> str:
   carrier[commands.ENQUEUED_AT_KEY] = str(time.time())
   if worker_manager is not None:
     owner = await asyncio.to_thread(owner_of, command.model_id)
-    await state.set_value(f"{PENDING_TRAIN_PREFIX}{owner}:{command.request_id}", "1", ttl_seconds=PENDING_TRAIN_TTL_SECONDS)
+    pending_key = f"{PENDING_TRAIN_PREFIX}{owner}:{command.request_id}"
+    await state.set_value(pending_key, "1", ttl_seconds=PENDING_TRAIN_TTL_SECONDS)
+    pending_train_keys[command.request_id] = pending_key
   await store.put_request(commands.wire(command.model_copy(update={"trace_context": carrier})), active_set_id=active_set_id)
   run_records.enqueued(command.model_id)
   # One line per training request so a request that never reaches a worker can
@@ -925,6 +939,37 @@ async def every_interval(step, interval: float = SESSION_REAP_INTERVAL_SEC) -> N
       traceback.print_exc()
 
 
+async def _sweep_failed_owner_locked(owner: str) -> bool:
+  """Fail pending requests for one owner's Failed workers and delete Failed shared Workloads.
+
+  Caller holds owner_locks[owner]. Returns True when the owner's entire sampler pool was Failed and swept.
+  """
+  assert worker_manager is not None
+  group = await asyncio.to_thread(worker_manager.inspect_owner, owner)
+  trainers = [w for w in group if w.get("role") == "trainer" and w.get("state") == FAILED]
+  if trainers:
+    prefix = f"{PENDING_TRAIN_PREFIX}{owner}:"
+    keys = list(await state.scan_values(prefix))
+    msg = f"Trainer worker failed ({trainers[0].get('detail') or 'worker failed'}); resume from your last checkpoint"
+    payload = {"type": "RequestFailedResponse", "error_message": msg, "category": "server"}
+    for key in keys:
+      await store.set_result(key.removeprefix(prefix), payload)
+    await _clear_pending_train(owner, keys)
+  samplers = [w for w in group if w.get("role") == "sampler"]
+  failed_sampler_pool = bool(samplers and all(w.get("state") == FAILED for w in samplers) and get_sampler_backend() == "vllm")
+  if failed_sampler_pool:
+    msg = f"Sampler worker failed ({samplers[0].get('detail') or 'worker failed'}); resume from your last checkpoint"
+    sampling, pool = SamplingStore(store.redis), pool_name(samplers[0]["model_id"])
+    if await sampling.fail_pool(pool, {"type": "RequestFailedResponse", "error_message": msg, "category": "server"}):
+      await sampling.delete_if_empty(pool)
+  for w in group:
+    if w.get("state") == FAILED and (name := w.get("workload")):
+      meta = await get_model_metadata(state, w["model_id"])
+      if meta is None or meta.shares_runtime():
+        await asyncio.to_thread(worker_manager.delete_workload, name)
+  return failed_sampler_pool
+
+
 async def sweep_failed_workers() -> None:
   """Fails pending requests for Failed trainers and sampler pools, then deletes Failed shared LoRA Workloads."""
   if worker_manager is None:
@@ -932,27 +977,7 @@ async def sweep_failed_workers() -> None:
   failed_owners = {w["owner"] for w in await asyncio.to_thread(worker_manager.workers) if w.get("owner") and w.get("state") == FAILED}
   for owner in failed_owners:
     async with owner_locks[owner]:
-      group = await asyncio.to_thread(worker_manager.inspect_owner, owner)
-      trainers = [w for w in group if w.get("role") == "trainer" and w.get("state") == FAILED]
-      if trainers:
-        prefix = f"{PENDING_TRAIN_PREFIX}{owner}:"
-        keys = list(await state.scan_values(prefix))
-        msg = f"Trainer worker failed ({trainers[0].get('detail') or 'worker failed'}); resume from your last checkpoint"
-        payload = {"type": "RequestFailedResponse", "error_message": msg, "category": "server"}
-        for key in keys:
-          await store.set_result(key.removeprefix(prefix), payload)
-        await state.delete_values(*keys)
-      samplers = [w for w in group if w.get("role") == "sampler"]
-      if samplers and all(w.get("state") == FAILED for w in samplers) and get_sampler_backend() == "vllm":
-        msg = f"Sampler worker failed ({samplers[0].get('detail') or 'worker failed'}); resume from your last checkpoint"
-        sampling, pool = SamplingStore(store.redis), pool_name(samplers[0]["model_id"])
-        if await sampling.fail_pool(pool, {"type": "RequestFailedResponse", "error_message": msg, "category": "server"}):
-          await sampling.delete_if_empty(pool)
-      for w in group:
-        if w.get("state") == FAILED and (name := w.get("workload")):
-          meta = await get_model_metadata(state, w["model_id"])
-          if meta is None or meta.shares_runtime():
-            await asyncio.to_thread(worker_manager.delete_workload, name)
+      await _sweep_failed_owner_locked(owner)
 
 
 async def reap_dead_sessions():
@@ -1017,7 +1042,13 @@ async def reconcile_job(sampling: SamplingStore, pool: str, job: str) -> None:
     if await asyncio.to_thread(worker_manager.sampler_exists, job):
       return
     if await session_registry.in_use(owner):
-      await asyncio.to_thread(worker_manager.ensure, job, "sampler")
+      # Sweep while holding owner_locks[owner] and never wait on sweep_failed_workers (which needs the same lock).
+      if await _sweep_failed_owner_locked(owner) or job not in await sampling.pending_jobs(pool):
+        return
+      try:
+        await asyncio.to_thread(worker_manager.ensure, job, "sampler", wait_failed=False)
+      except WorkloadFailedError:
+        await _sweep_failed_owner_locked(owner)
       return
     message = f"The pool of {job} is gone and its session ended before a sampler read the request"
     if failed := await sampling.fail_job(pool, job, {"type": "RequestFailedResponse", "error_message": message}):
@@ -1310,8 +1341,9 @@ async def delete_model(req: ModelRequest):
   elif worker_manager is not None:
     print(f"[API_SERVER] Requesting shutdown of workers for model {model_id}...")
     await store.put_request(commands.wire(commands.Shutdown(model_id=model_id)), active_set_id=await _resolve_active_set_id(model_id))
+  owner = await asyncio.to_thread(owner_of, model_id)
   # Under the owner lock the reconcile takes, so it cannot bring back a pool for the job between these steps.
-  async with owner_locks[await asyncio.to_thread(owner_of, model_id)]:
+  async with owner_locks[owner]:
     now = time.time()
     meta.status = "completed"
     meta.completed_at = now
@@ -1322,6 +1354,7 @@ async def delete_model(req: ModelRequest):
       await SamplingStore(store.redis).fail_job(meta.pool(model_id), model_id, result)
     if worker_manager is not None and not meta.shares_runtime():
       await asyncio.to_thread(worker_manager.release, model_id)
+      await _clear_pending_train(owner)
       if get_sampler_backend() == "vllm":
         await SamplingStore(store.redis).delete_if_empty(meta.pool(model_id))
   return {"status": "ok"}
@@ -1400,6 +1433,8 @@ async def retrieve_future(req: RetrieveFutureRequest, accept: str = Header(defau
   """
   request_id = req.request_id
   result = await store.get_result(request_id, timeout=60.0)
+  if not (isinstance(result, dict) and result.get("type") == "try_again") and (pending_key := pending_train_keys.pop(request_id, None)):
+    await state.delete_values(pending_key)
   if result is None:
     return JSONResponse(status_code=400, content={"type": "RequestFailedResponse", "error_message": "Future not found"})
   if isinstance(result, dict) and result.get("type") == "RequestFailedResponse":

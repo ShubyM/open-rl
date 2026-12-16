@@ -172,6 +172,30 @@ class PoolAcceptTest(RedisTestCase):
     await api_server.reconcile_pools()
     self.assertLessEqual(launched, self.launched())
 
+  async def test_reconcile_sweeps_failed_shared_sampler_without_stalling_on_sweep_lock(self) -> None:
+    for mode in ("fresh", "stale_cache", "concurrent_sweep"):
+      with self.subTest(mode=mode):
+        self.base = f"org/m-{uuid.uuid4().hex[:8]}"
+        pool = default_metadata(self.base).pool(self.base)
+        session = await self.sampling_on_kubernetes(live=True)
+        (workload_name,) = list(self.workloads.existing)
+        req = await self.sample(0, session)
+        if mode == "stale_cache":
+          self.manager.workers()  # seed cache before the Workload flips Failed
+        self.workloads.existing[workload_name]["status"] = {"phase": "Failed", "reason": "PreemptedByKueue"}
+        self.apps.objects.clear()  # missing dispatcher makes sampler_exists return False
+        coro = (
+          asyncio.gather(api_server.sweep_failed_workers(), api_server.reconcile_pools())
+          if mode == "concurrent_sweep"
+          else api_server.reconcile_pools()
+        )
+        await asyncio.wait_for(coro, timeout=2.0)
+        self.assertNotIn(workload_name, self.workloads.existing)
+        self.assertIn(workload_name, self.workloads.deleted)
+        self.assertFalse(await self.redis.exists(stream_key(pool)))
+        res = (await self.client.post("/api/v1/retrieve_future", json={"request_id": req["request_id"]})).json()
+        self.assertEqual((res["type"], res["category"]), ("RequestFailedResponse", "server"))
+
 
 class PoolsNeedRedisTest(unittest.IsolatedAsyncioTestCase):
   def env(self, **values: str):

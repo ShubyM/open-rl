@@ -973,6 +973,57 @@ class PreemptionSweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((res.status_code, res.json()["type"], res.json()["category"]), (200, "RequestFailedResponse", "server"))
         self.assertEqual((await client.post("/api/v1/retrieve_future", json={"request_id": req_done})).json()["type"], "optim_step")
         self.assertEqual(deleted, ["wl-shared"])
+        for rid in (req_excl, req_done, req_shared):
+          self.assertNotIn(rid, api_server.pending_train_keys)
+
+  async def test_pending_train_keys_cleared_on_retrieve_reap_and_exclusive_delete(self) -> None:
+    from server.session_registry import SessionRegistry
+    from server.worker_manager import owner_id
+
+    class FastStore(InMemoryStore):
+      async def get_result(self, req_id, timeout):
+        return await super().get_result(req_id, min(timeout, 0.01))
+
+    store, state = FastStore(), InMemoryStateStore()
+    with (
+      patch.dict(os.environ, {"SAMPLING_BACKEND": "torch"}),
+      patch.object(api_server, "store", store),
+      patch.object(api_server, "state", state),
+      patch.object(api_server, "session_registry", SessionRegistry(state)),
+      patch("server.worker_manager.get_state_store", return_value=state),
+      patch.object(api_server, "worker_manager", RuntimeManager()),
+    ):
+      async with asgi_client() as client:
+        excl = (await client.post("/api/v1/create_model", json={"base_model": "m", "user_metadata": {"openrl.exclusive": True}})).json()["request_id"]
+        shared_a = (await client.post("/api/v1/create_model", json={"base_model": "m"})).json()["request_id"]
+        shared_b = (await client.post("/api/v1/create_model", json={"base_model": "m"})).json()["request_id"]
+
+        req_done = (await client.post("/api/v1/optim_step", json={"model_id": excl, "adam_params": {"learning_rate": 1e-4}})).json()["request_id"]
+        req_stale = (await client.post("/api/v1/optim_step", json={"model_id": excl, "adam_params": {"learning_rate": 1e-4}})).json()["request_id"]
+        req_b = (await client.post("/api/v1/optim_step", json={"model_id": shared_b, "adam_params": {"learning_rate": 1e-4}})).json()["request_id"]
+        key_done = f"{api_server.PENDING_TRAIN_PREFIX}{excl}:{req_done}"
+        key_stale = f"{api_server.PENDING_TRAIN_PREFIX}{excl}:{req_stale}"
+        key_b = f"{api_server.PENDING_TRAIN_PREFIX}{owner_id('m')}:{req_b}"
+
+        # try_again keeps the pending key; a completed response removes it.
+        self.assertEqual((await client.post("/api/v1/retrieve_future", json={"request_id": req_done})).json()["type"], "try_again")
+        self.assertIn(key_done, await state.scan_values(api_server.PENDING_TRAIN_PREFIX))
+        await store.set_result(req_done, {"type": "optim_step", "metrics": {}})
+        self.assertEqual((await client.post("/api/v1/retrieve_future", json={"request_id": req_done})).json()["type"], "optim_step")
+        self.assertNotIn(key_done, await state.scan_values(api_server.PENDING_TRAIN_PREFIX))
+        self.assertNotIn(req_done, api_server.pending_train_keys)
+
+        # Deleting a shared-runtime job must leave sibling jobs' pending keys intact; exclusive delete clears its owner's keys.
+        self.assertEqual((await client.post("/api/v1/delete_model", json={"model_id": shared_a})).status_code, 200)
+        self.assertIn(key_b, await state.scan_values(api_server.PENDING_TRAIN_PREFIX))
+        self.assertEqual((await client.post("/api/v1/delete_model", json={"model_id": excl})).status_code, 200)
+        self.assertNotIn(key_stale, await state.scan_values(api_server.PENDING_TRAIN_PREFIX))
+        self.assertNotIn(req_stale, api_server.pending_train_keys)
+
+        # Reaping an idle shared owner clears any remaining keys.
+        await api_server.reap_owner(owner_id("m"))
+        self.assertNotIn(key_b, await state.scan_values(api_server.PENDING_TRAIN_PREFIX))
+        self.assertNotIn(req_b, api_server.pending_train_keys)
 
 
 if __name__ == "__main__":
