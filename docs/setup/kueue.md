@@ -10,27 +10,21 @@ Enable Kueue when you want cluster-level queueing, shared GPU quotas across team
 
 Follow the [Kueue installation guide](https://kueue.sigs.k8s.io/docs/installation/) (tested with Kueue v0.21+ on Kubernetes 1.34+ with GA DRA).
 
-In Kueue's kueue-manager-config ConfigMap (controller_manager_config.yaml), enable pod and batch/job under integrations.frameworks, and make sure managedJobsNamespaceSelector includes openrl-system and any team namespaces. Because OpenRL currently allocates GPUs through DRA, also map gpu.nvidia.com to nvidia.com/gpu with the KueueDRAIntegration feature gate enabled (Kueue v0.18+, previously DynamicResourceAllocation).
-
-```yaml
-integrations:
-  frameworks:
-    - "pod"
-    - "batch/job"
-resources:
-  deviceClassMappings:
-    - name: nvidia.com/gpu
-      deviceClassNames:
-        - gpu.nvidia.com
-```
-
-If you edit this ConfigMap on a running cluster, restart the manager so it loads the change:
+Kueue v0.21+ already enables pod and batch/job under integrations.frameworks, turns on the KueueDRAIntegration feature gate, includes non-system namespaces in managedJobsNamespaceSelector, and leaves manageJobsWithoutQueueName set to false. On v0.21+, the only required change to kueue-manager-config (controller_manager_config.yaml) is adding resources.deviceClassMappings so Kueue counts DRA gpu.nvidia.com devices as nvidia.com/gpu. On older releases (Kueue v0.18+, where the gate was named DynamicResourceAllocation), also confirm pod, batch/job, and that feature gate are enabled.
 
 ```bash
-kubectl -n kueue-system rollout restart deployment/kueue-controller-manager
+CFG="$(kubectl -n kueue-system get cm kueue-manager-config -o jsonpath='{.data.controller_manager_config\.yaml}')"
+if grep -q '^resources:' <<< "$CFG"; then
+  echo "Add deviceClassMappings under the existing resources block manually" >&2
+else
+  printf '%s\nresources:\n  deviceClassMappings:\n    - name: nvidia.com/gpu\n      deviceClassNames:\n        - gpu.nvidia.com\n' "$CFG" \
+    | kubectl -n kueue-system create cm kueue-manager-config --from-file=controller_manager_config.yaml=/dev/stdin --dry-run=client -o json \
+    | kubectl -n kueue-system patch cm kueue-manager-config --type=merge --patch-file=/dev/stdin
+  kubectl -n kueue-system rollout restart deployment/kueue-controller-manager
+fi
 ```
 
-Keep Kueue's default manageJobsWithoutQueueName set to false so non-queued pods (including shared 1-GPU FFT, OpenRL control-plane pods, and CPU-only Tinker client jobs) bypass Kueue. If openrl-system is excluded by managedJobsNamespaceSelector, Kueue silently ignores OpenRL pods instead of gating them.
+Keep manageJobsWithoutQueueName set to false so non-queued pods (including shared 1-GPU FFT, OpenRL control-plane pods, and CPU-only Tinker client jobs) bypass Kueue. Make sure managedJobsNamespaceSelector includes openrl-system and any team namespaces; if openrl-system is excluded, Kueue silently ignores OpenRL pods rather than gating them.
 
 ## 2. Label Kueue-Managed Nodes
 
