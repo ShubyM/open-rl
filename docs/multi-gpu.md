@@ -41,7 +41,10 @@ prefix-routed vLLM sampler replicas — the exact 8-GPU layout used by the
   `openrl.trainer_backend=automodel` and `openrl.fine_tuning_type=lora`. Full
   fine-tuning (`openrl.fine_tuning_type=full`) is 1 GPU only.
 - **Single-node trainer (2–8 GPUs).** All trainer GPUs land on one node, and
-  `openrl.trainer_cp` must divide `openrl.trainer_device_count`.
+  `openrl.trainer_cp` must divide `openrl.trainer_device_count`. Under the
+  current Automodel image (`v0.7.0`, SDPA without Transformer Engine),
+  `trainer_cp > 1` is rejected on `Qwen2ForCausalLM` and `Qwen3ForCausalLM`
+  (which require `backend.attn="te"`).
 - **Multi-GPU samplers (`openrl.sampler_device_count > 1`).** Each sampler
   replica defaults to 1 GPU and scales horizontally via `openrl.sampler_replicas`
   (`1` to `8`). Set `openrl.sampler_device_count` (`2` to `8`) to shard a

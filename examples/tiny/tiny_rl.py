@@ -94,7 +94,7 @@ def main(config: Config) -> None:
     # Qwen2.5-0.5B ties lm_head to embed_tokens; LoRA on the tied head trips a
     # PEFT warning and vLLM cannot load lm_head adapter weights at all.
     train_unembed=False,
-  )
+  ).result()
 
   # Progress and diagnosis live on the server. While a call below blocks, this
   # tells you what the cluster is doing for this model.
@@ -112,7 +112,7 @@ def main(config: Config) -> None:
 
     mean_reward = 0.0
     for step in range(1, config.steps + 1):
-      sampler = trainer.save_weights_and_get_sampling_client()
+      sampler = trainer.save_weights_and_get_sampling_client().result()
       sequences = sampler.sample(prompt=prompt, num_samples=config.samples_per_prompt, sampling_params=sampling_params).result().sequences
 
       rewards = []

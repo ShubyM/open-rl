@@ -143,7 +143,7 @@ def load_pairs(seed: int, train_limit: int, eval_limit: int) -> tuple[list[list[
 def evaluate(
   client: Any, trainer: Any, tokenizer: Any, alias: str, examples: list[dict[str, Any]], max_tokens: int
 ) -> tuple[float, float, list[tuple[str, str, str]]]:
-  sampler = client.create_sampling_client(trainer.save_weights_for_sampler(name=alias).result().path)
+  sampler = client.create_sampling_client(trainer.save_weights_for_sampler(name=alias).result().path).result()
   exact = 0.0
   similarity = 0.0
   rows = []
@@ -184,11 +184,11 @@ def plot_metrics(losses: list[float], eval_steps: list[int], eval_exact: list[fl
 
 
 def run_training(config: Config) -> dict[str, float]:
-  capabilities = require_server(config.base_url, expected_model=config.base_model)
+  capabilities = require_server(config.base_url)
   print(f"Server ready at {config.base_url} | model={capabilities.get('default_model') or 'unset'}")
 
   client = tinker.ServiceClient(api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"), base_url=config.base_url)
-  trainer = client.create_lora_training_client(base_model=config.base_model, rank=config.rank)
+  trainer = client.create_lora_training_client(base_model=config.base_model, rank=config.rank).result()
   tokenizer = trainer.get_tokenizer()
 
   train_pairs, eval_pairs = load_pairs(config.seed, config.train_limit, config.eval_limit)

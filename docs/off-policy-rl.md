@@ -19,17 +19,18 @@ Unknown `loss_fn_config` keys are rejected with `ValueError`.
 | `mis_rho_min` | `float` (`>= 0`) | `None` | `importance_sampling`, `stable_reinforce`, `ppo` | Lower bound for the detached MIS mask `1[mis_rho_min <= rho_t <= mis_rho_max]`. On `ppo`, the mask applies to the clipped surrogate before the KL penalty. |
 | `mis_rho_max` | `float` (`> 0`) | `None` | `importance_sampling`, `stable_reinforce`, `ppo` | Upper bound for the detached MIS mask. Must satisfy `mis_rho_min <= mis_rho_max` when both are set. |
 | `tis_rho_max` | `float` (`> 0`) | `None` | `importance_sampling`, `stable_reinforce` | Truncated Importance Sampling upper cap `min(rho_t, tis_rho_max)`. Rejected on `ppo`. |
-| `score_centering` | `0`/`1` or `bool`/`str` | `0` (`1` on `stable_reinforce`) | `importance_sampling`, `stable_reinforce` | Enables Score Centering. Requires inline `topk_token_ids`/`topk_logprobs` in `loss_fn_inputs`. Rejected on `ppo`. |
+| `score_centering` | `0`/`1` or `bool`/`str` | `0` (`1` on `stable_reinforce`) | `importance_sampling`, `stable_reinforce` | Enables Score Centering. Reads top-K logprobs either inline (`topk_token_ids`/`topk_logprobs` in `loss_fn_inputs`) or from the stability cache via `record_stability_info=True` and provenance `sequence_id` spans. Rejected on `ppo`. |
 | `top_p` | `float` in `(0.0, 1.0]` | `1.0` | `importance_sampling`, `stable_reinforce`, `ppo` | Re-applies top-p nucleus truncation to trainer logits before `log_softmax`. |
 | `temperature` | `float` (`> 0`) | `1.0` | `importance_sampling`, `stable_reinforce`, `ppo` | Scales trainer logits by `1 / temperature` before top-p truncation and `log_softmax`. |
 | `kl_coeff` | `float` (`>= 0`) | `0.0` | `stable_reinforce`, `ppo` | Optional reverse-KL regularization weight. |
 
-### Sampler Environment Variables
+### Server and Sampler Environment Variables
 
 | Variable | Values | Description |
 | --- | --- | --- |
+| `OPEN_RL_TOPK_REDIS_URL` | `redis://host:port/db` | Dedicated volatile Redis instance for per-sequence top-K stability blobs written when sampling with `record_stability_info=True` (forwarded by the API server to dispatchers and trainers; unset returns HTTP 400). Use a separate instance from control-plane `REDIS_URL`. |
 | `VLLM_LOGPROBS_MODE` | `raw_logprobs`, `processed_logprobs` | Selects whether vLLM reports pre-sampling (`raw_logprobs`) or post-temperature/top-p (`processed_logprobs`) logprobs. Use `processed_logprobs` when pairing with Top-p Replay. |
-| `VLLM_MAX_LOGPROBS` | `int` (e.g. `64`) | Sets vLLM's `max_logprobs` cap so `topk_sample_logprobs=32` (or larger `K`) is accepted by the sampler. |
+| `VLLM_MAX_LOGPROBS` | `int` (e.g. `64`) | Sets vLLM's `max_logprobs` cap so `topk_sample_logprobs=32` (or larger `K`) is accepted by the sampler. GPU samplers default to `65` (allowing `topk_sample_logprobs` up to `64`). |
 
 ## Usage with `tinker==0.41.0`
 
@@ -59,7 +60,7 @@ response = await sampling_client.sample_async(
 )
 ```
 
-Step 2: Attach `topk_token_ids` and `topk_logprobs` to `loss_fn_inputs` and call `forward_backward_async` with `loss_fn="stable_reinforce"` (Score Centering is enabled by default; optionally add `mis_rho_min`, `mis_rho_max`, `tis_rho_max`, or `kl_coeff`):
+Step 2: Attach `topk_token_ids` and `topk_logprobs` to `loss_fn_inputs` (or, with `OPEN_RL_TOPK_REDIS_URL` set and a sampling client opened via `record_stability_info=True`, attach provenance spans referencing `sequence.sequence_id` with `datum.with_provenance(...)` as in `examples/score_centering/countdown_repro.py`) and call `forward_backward_async` with `loss_fn="stable_reinforce"` (Score Centering is enabled by default; optionally add `mis_rho_min`, `mis_rho_max`, `tis_rho_max`, or `kl_coeff`):
 
 ```python
 result = await training_client.forward_backward_async(
