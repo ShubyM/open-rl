@@ -32,6 +32,9 @@ class StoreStub:
   async def set_result(self, req_id: str, result: dict) -> None:
     self.futures[req_id] = result
 
+  async def expire_value(self, key: str, ttl_seconds: float) -> bool:
+    return key in self.kv_store
+
   async def set_value(self, key: str, value: str, ttl_seconds: float | None = None) -> None:
     self.kv_store[key] = value
 

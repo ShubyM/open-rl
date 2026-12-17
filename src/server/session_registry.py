@@ -32,9 +32,14 @@ class SessionRegistry:
     self.state = state
     self.ttl_seconds = ttl_seconds
 
-  async def heartbeat(self, session_id: str) -> None:
+  async def heartbeat(self, session_id: str, *, create: bool = False) -> bool:
     key = f"open_rl:session:{session_id}"
-    await self.state.set_value(key, await self.state.get_value(key) or "{}", ttl_seconds=self.ttl_seconds)
+    if await self.state.expire_value(key, self.ttl_seconds):
+      return True
+    if not create:
+      return False
+    await self.state.set_value(key, "{}", ttl_seconds=self.ttl_seconds)
+    return True
 
   async def update_metadata(self, session_id: str, user_metadata: dict[str, Any]) -> None:
     await self.state.set_value(f"open_rl:session:{session_id}", json.dumps(user_metadata), ttl_seconds=self.ttl_seconds)
@@ -54,7 +59,7 @@ class SessionRegistry:
 
   async def attach(self, session_id: str, owner: str) -> None:
     """The session is using this owner's workers from now on."""
-    await self.heartbeat(session_id)
+    await self.heartbeat(session_id, create=True)
     await self.state.add_to_set("open_rl:owners", owner)
     await self.state.add_to_set(f"open_rl:owner:{owner}", session_id)
 

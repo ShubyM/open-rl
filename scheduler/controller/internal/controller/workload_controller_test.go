@@ -1658,6 +1658,48 @@ func TestExclusivePreemptionLifecycle(t *testing.T) {
 		t.Fatalf("pre-bind gang sampler respawned: st=%+v", st)
 	}
 
+	// Deleting the host node fails a placed pod immediately once confirmed against the live reader.
+	gone := worker("gone", "m", openrlv1alpha1.RoleSampler, "10Gi")
+	gone.Spec.PodGroup, gone.Spec.PodGroupSize = "gang-m", 2
+	r, _, _ = setup(gone, true)
+	var hostNode corev1.Node
+	if err := r.Get(ctx, types.NamespacedName{Name: testNode}, &hostNode); err != nil {
+		t.Fatal(err)
+	}
+	r.reader = fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(getWorker(t, r, "gone"), hostNode.DeepCopy()).Build()
+	_ = r.Delete(ctx, &hostNode)
+	if res := runReconcile(t, r, "gone"); res.RequeueAfter == 0 || getWorker(t, r, "gone").Status.Phase == openrlv1alpha1.PhaseFailed {
+		t.Fatalf("stale cached node NotFound failed worker: res=%+v st=%+v", res, getWorker(t, r, "gone").Status)
+	}
+	r.reader = nil
+	runReconcile(t, r, "gone")
+	if st := getWorker(t, r, "gone").Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "no longer exists") {
+		t.Fatalf("deleted node did not fail gang sampler: st=%+v", st)
+	}
+
+	// A gang member exiting 0 (SIGTERM) fails the Workload whether pod.phase flipped or only the container terminated.
+	for _, tc := range []struct {
+		name  string
+		phase corev1.PodPhase
+		cs    []corev1.ContainerStatus
+	}{
+		{"exit0-phase", corev1.PodSucceeded, nil},
+		{"exit0-cs", corev1.PodRunning, []corev1.ContainerStatus{{Name: "worker", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}}}},
+	} {
+		gm := worker(tc.name, "m", openrlv1alpha1.RoleSampler, "10Gi")
+		gm.Spec.PodGroup, gm.Spec.PodGroupSize = "gang-m", 2
+		r, _, pod = setup(gm, true)
+		pod.Spec.RestartPolicy = corev1.RestartPolicyOnFailure
+		_ = r.Update(ctx, pod)
+		pod = getPod(t, r, "orw-"+tc.name)
+		pod.Status.Phase, pod.Status.ContainerStatuses = tc.phase, tc.cs
+		_ = r.Status().Update(ctx, pod)
+		runReconcile(t, r, tc.name)
+		if st := getWorker(t, r, tc.name).Status; st.Phase != openrlv1alpha1.PhaseFailed {
+			t.Fatalf("%s: status = %+v, want Failed", tc.name, st)
+		}
+	}
+
 	// PodFailed keeps its reason while terminating, emits no Preempted event, and clears placement on delete.
 	oom := trainerWorker("oom", "m")
 	r, rec, pod = setup(oom, true)
@@ -1957,8 +1999,8 @@ func TestQueuedWorkloadRequiresExplicitKueueNodeLabel(t *testing.T) {
 	r := newReconciler(t, append(enabledNode(), queued)...)
 	runReconcile(t, r, queued.Name)
 
-	if st := getWorker(t, r, queued.Name).Status; st.Phase != openrlv1alpha1.PhasePending || st.PodName != "" {
-		t.Fatalf("queued workload without openrl.io/kueue=true node: status = %+v, want Pending without pod", st)
+	if st := getWorker(t, r, queued.Name).Status; st.Phase != openrlv1alpha1.PhasePending || st.PodName != "" || !strings.Contains(st.Reason, NodeLabelKueue+"=true") {
+		t.Fatalf("queued workload without openrl.io/kueue=true node: status = %+v, want Pending mentioning %s=true", st, NodeLabelKueue)
 	}
 	var tmpl resourcev1.ResourceClaimTemplate
 	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: claimNameFor(queued)}, &tmpl); !apierrors.IsNotFound(err) {

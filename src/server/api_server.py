@@ -699,13 +699,31 @@ async def _extract_and_persist_model_metadata(
     worker_manager is None or isinstance(worker_manager, LocalWorkerManager)
   ):
     raise ValueError("TPU workers need a server that launches workers as pods")
-  effective_exclusive = settings.exclusive or settings.trainer_device_count > 1 or settings.sampler_device_count > 1
+  model_id = model_id or str(uuid.uuid4())
+  meta_obj = TrainingModelMetadata(
+    base_model=base_model,
+    created_at=time.time(),
+    fine_tuning_type=fine_tuning_type,
+    lora_config=lora_config,
+    sampler_replicas=settings.sampler_replicas,
+    exclusive=settings.exclusive,
+    trainer_backend=settings.trainer_backend,
+    trainer_accel_prefs=settings.trainer_accel_prefs,
+    sampler_accel_prefs=settings.sampler_accel_prefs,
+    trainer_device_count=settings.trainer_device_count,
+    sampler_device_count=settings.sampler_device_count,
+    trainer_cp=settings.trainer_cp,
+    sampler_dtype=settings.sampler_dtype,
+    master_dtype=settings.master_dtype,
+    recipe=settings.recipe,
+    client_log_id=settings.client_log_id,
+  )
   check_supported(
     fine_tuning_type,
     settings.trainer_backend,
     settings.trainer_accel_prefs,
     settings.sampler_accel_prefs,
-    effective_exclusive,
+    meta_obj.is_exclusive(),
     settings.trainer_device_count,
     settings.sampler_device_count,
   )
@@ -726,40 +744,21 @@ async def _extract_and_persist_model_metadata(
   if fine_tuning_type == "full" and (settings.sampler_accel_prefs == "tpu" or settings.trainer_backend == "torchtitan") and weight_sync != "full":
     print(f"[API_SERVER] weight sync {weight_sync} -> full: a TPU sampler or a torchtitan trainer uses full checkpoints")
     weight_sync = "full"
-  weight_sync_cfg = WeightSyncConfig(strategy=weight_sync)
   if fine_tuning_type == "full" and settings.trainer_accel_prefs == "tpu" and settings.fft_cpu_offload:
     raise ValueError("openrl.fft_cpu_offload=true is not supported on a TPU trainer")
-  # Nothing parks an exclusive or multi-device trainer, so it stays on the GPU.
-  cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not effective_exclusive
-  full_config = FFTConfig(
-    seed=settings.fft_seed,
-    cpu_offload=cpu_offload,
-    weight_sync_strategy=weight_sync_cfg.strategy,
-    master_dtype=settings.master_dtype,
-  ).model_dump()
-  model_id = model_id or str(uuid.uuid4())
-  meta_obj = TrainingModelMetadata(
-    base_model=base_model,
-    created_at=time.time(),
-    fine_tuning_type=fine_tuning_type,
-    weight_sync_config=weight_sync_cfg,
-    full_config=full_config,
-    lora_config=lora_config,
-    sampler_replicas=settings.sampler_replicas,
-    exclusive=settings.exclusive,
-    trainer_backend=settings.trainer_backend,
-    trainer_accel_prefs=settings.trainer_accel_prefs,
-    sampler_accel_prefs=settings.sampler_accel_prefs,
-    trainer_device_count=settings.trainer_device_count,
-    sampler_device_count=settings.sampler_device_count,
-    trainer_cp=settings.trainer_cp,
-    sampler_dtype=settings.sampler_dtype,
-    master_dtype=settings.master_dtype,
-    recipe=settings.recipe,
-    client_log_id=settings.client_log_id,
-  )
+  if fine_tuning_type == "full" and settings.fft_cpu_offload and not meta_obj.shares_gpu():
+    raise ValueError("openrl.fft_cpu_offload=true requires shared-GPU time-slicing (not exclusive or multi-device)")
   if meta_obj.sampler_replicas > 1 and meta_obj.shares_gpu():
     raise ValueError("openrl.sampler_replicas above 1 needs samplers on GPUs of their own; set openrl.exclusive=true")
+  # Nothing parks an exclusive or multi-device trainer, so it stays on the GPU.
+  cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not meta_obj.is_exclusive()
+  meta_obj.weight_sync_config = WeightSyncConfig(strategy=weight_sync)
+  meta_obj.full_config = FFTConfig(
+    seed=settings.fft_seed,
+    cpu_offload=cpu_offload,
+    weight_sync_strategy=weight_sync,
+    master_dtype=settings.master_dtype,
+  )
   await persist_on_runtime_slot(model_id, meta_obj)
 
   return model_id, meta_obj
@@ -1299,8 +1298,7 @@ async def create_session(req: CreateSessionRequest):
 
 @app.post("/api/v1/session_heartbeat")
 async def session_heartbeat(req: SessionHeartbeatRequest):
-  if req.session_id:
-    await session_registry.heartbeat(req.session_id)
+  if req.session_id and await session_registry.heartbeat(req.session_id):
     run_records.session_seen(req.session_id)
   return {"type": "session_heartbeat"}
 

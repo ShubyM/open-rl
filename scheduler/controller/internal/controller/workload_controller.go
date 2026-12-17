@@ -125,7 +125,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	request := requestFrom(&worker)
-	eligibleFleet := fleetForWorkload(fleet, worker.Spec.QueueName != "")
+	eligibleFleet := fleetForWorkload(fleet, worker.Spec.QueueName != "", request.Type)
 	if request.Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
 		return r.placeTPU(ctx, &worker, request, eligibleFleet)
 	}
@@ -172,7 +172,7 @@ func (r *WorkloadReconciler) handleLostPod(ctx context.Context, worker *openrlv1
 		return false, ctrl.Result{}, nil
 	}
 	needsConfirm := pod == nil && ((worker.Status.Phase == openrlv1alpha1.PhaseFailed && (worker.Status.NodeName != "" || worker.Status.ClaimName != "")) ||
-		(worker.Status.Phase != openrlv1alpha1.PhaseFailed && lostPodReason(worker, nil) != ""))
+		(worker.Status.Phase != openrlv1alpha1.PhaseFailed && lostPodReason(worker, nil, false) != ""))
 	if needsConfirm {
 		// findPod reads the cached informer; confirm NotFound against the API server before failing or clearing.
 		if live, err := r.readPod(ctx, r.fleetReader(), podName); err != nil {
@@ -189,7 +189,23 @@ func (r *WorkloadReconciler) handleLostPod(ctx context.Context, worker *openrlv1
 		}
 		return true, ctrl.Result{}, nil
 	}
-	if reason := lostPodReason(worker, pod); reason != "" {
+	nodeGone := false
+	if pod != nil && pod.Spec.NodeName != "" {
+		var node corev1.Node
+		err := r.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return true, ctrl.Result{}, fmt.Errorf("read node %s: %w", pod.Spec.NodeName, err)
+		}
+		if apierrors.IsNotFound(err) {
+			if liveErr := r.fleetReader().Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node); liveErr == nil {
+				return true, ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+			} else if !apierrors.IsNotFound(liveErr) {
+				return true, ctrl.Result{}, fmt.Errorf("read node %s: %w", pod.Spec.NodeName, liveErr)
+			}
+			nodeGone = true
+		}
+	}
+	if reason := lostPodReason(worker, pod, nodeGone); reason != "" {
 		if pod != nil {
 			return true, ctrl.Result{}, r.fail(ctx, worker, "Preempted", reason)
 		}
@@ -1027,7 +1043,23 @@ func (r *WorkloadReconciler) fail(ctx context.Context, worker *openrlv1alpha1.Wo
 	})
 }
 
-func lostPodReason(worker *openrlv1alpha1.Workload, pod *corev1.Pod) string {
+func workerExitedCleanly(worker *openrlv1alpha1.Workload, pod *corev1.Pod) bool {
+	if pod.Status.Phase == corev1.PodSucceeded {
+		return true
+	}
+	if pod.Spec.RestartPolicy != corev1.RestartPolicyOnFailure && pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
+		return false
+	}
+	name := workerContainerName(worker)
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == name && cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func lostPodReason(worker *openrlv1alpha1.Workload, pod *corev1.Pod, nodeGone bool) string {
 	if pod != nil {
 		for _, c := range pod.Status.Conditions {
 			if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
@@ -1039,6 +1071,12 @@ func lostPodReason(worker *openrlv1alpha1.Workload, pod *corev1.Pod) string {
 				}
 				return string(corev1.DisruptionTarget)
 			}
+		}
+		if nodeGone {
+			return fmt.Sprintf("node %s no longer exists", pod.Spec.NodeName)
+		}
+		if worker.Spec.PodGroup != "" && workerExitedCleanly(worker, pod) {
+			return "gang member pod exited cleanly (exit code 0)"
 		}
 	}
 	nonRetriable := worker.Status.PlacedAt != nil || (worker.Spec.PodGroup != "" && worker.Status.PodName != "")
