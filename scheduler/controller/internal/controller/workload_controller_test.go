@@ -1671,10 +1671,28 @@ func TestExclusivePreemptionLifecycle(t *testing.T) {
 	if res := runReconcile(t, r, "gone"); res.RequeueAfter == 0 || getWorker(t, r, "gone").Status.Phase == openrlv1alpha1.PhaseFailed {
 		t.Fatalf("stale cached node NotFound failed worker: res=%+v st=%+v", res, getWorker(t, r, "gone").Status)
 	}
+	unlabeled := hostNode.DeepCopy()
+	delete(unlabeled.Labels, NodeLabelEnabled)
+	r.reader = fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(getWorker(t, r, "gone"), unlabeled).Build()
+	if res := runReconcile(t, r, "gone"); res.RequeueAfter != 0 || getWorker(t, r, "gone").Status.Phase == openrlv1alpha1.PhaseFailed {
+		t.Fatalf("unlabeled live node stalled or failed worker: res=%+v st=%+v", res, getWorker(t, r, "gone").Status)
+	}
 	r.reader = nil
 	runReconcile(t, r, "gone")
 	if st := getWorker(t, r, "gone").Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "no longer exists") {
 		t.Fatalf("deleted node did not fail gang sampler: st=%+v", st)
+	}
+
+	// A terminal PodFailed pod is still reported as Failed even during a cached-node miss.
+	relabeled := trainerWorker("relabeled", "m")
+	r, rec, pod = setup(relabeled, true)
+	pod.Status.Phase = corev1.PodFailed
+	_ = r.Status().Update(ctx, pod)
+	r.reader = fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(getWorker(t, r, "relabeled"), hostNode.DeepCopy()).Build()
+	_ = r.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testNode}})
+	runReconcile(t, r, "relabeled")
+	if st := getWorker(t, r, "relabeled").Status; st.Phase != openrlv1alpha1.PhaseFailed || strings.Contains(st.Reason, "no longer exists") || len(rec.Events) != 0 {
+		t.Fatalf("PodFailed on relabeled node mismatch: st=%+v events=%d", st, len(rec.Events))
 	}
 
 	// A gang member exiting 0 (SIGTERM) fails the Workload whether pod.phase flipped or only the container terminated.

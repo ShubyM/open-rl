@@ -392,7 +392,10 @@ class Settings(BaseModel):
   fft_seed: int | None = Field(default=None, description="Full fine-tuning only. The trainer's random seed.")
   fft_cpu_offload: Annotated[bool | None, BeforeValidator(parse_bool)] = Field(
     default=None,
-    description="Full fine-tuning only. Park trainer state in host memory between turns. Exclusive models default to off.",
+    description=(
+      "Full fine-tuning only. Park trainer state in host memory between turns. "
+      "Requires shared-GPU time-slicing; exclusive and multi-device models default to off and reject true."
+    ),
   )
 
 
