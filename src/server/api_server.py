@@ -120,10 +120,19 @@ async def reap_owner(owner: str) -> None:
     if await session_registry.in_use(owner):
       return
     print(f"[API_SERVER] No live session uses {owner}; tearing its workers down")
-    for model in await asyncio.to_thread(worker_manager.release_owner, owner):
+    released = await asyncio.to_thread(worker_manager.release_owner, owner)
+    for model in released:
       await state.delete_values(f"open_rl:trainer_ready:{model}")
       if get_sampler_backend() == "vllm":
         await SamplingStore(store.redis).delete_if_empty(pool_name(model))
+    now = time.time()
+    for model in released | {owner}:
+      meta = await get_model_metadata(state, model)
+      if meta is not None and not meta.shares_runtime() and meta.status == "active":
+        meta.status = "completed"
+        meta.completed_at = now
+        meta.updated_at = now
+        await persist_model_metadata(state, model, meta)
     await _clear_pending_train(owner)
     await session_registry.forget(owner)
 
@@ -1035,11 +1044,6 @@ async def reconcile_job(sampling: SamplingStore, pool: str, job: str) -> None:
   owner = owner_id(runtime)
   # Under the owner lock, so a reaper release cannot land between the checks and the ensure and leave a pool no one removes.
   async with owner_locks[owner]:
-    # Read again under the lock, since delete_model may have completed the job meanwhile.
-    if (current := await get_model_metadata(state, job)) is not None and current.status == "completed":
-      if failed := await sampling.fail_job(pool, job, {"type": "RequestFailedResponse", "error_message": f"{job} was deleted"}):
-        print(f"[API_SERVER] Failed {failed} sampling requests of {job}, which was deleted")
-      return
     # A pool that is up serves its requests, since a client may sample without a session.
     if await asyncio.to_thread(worker_manager.sampler_exists, job):
       return
@@ -1357,6 +1361,7 @@ async def delete_model(req: ModelRequest):
     if worker_manager is not None and not meta.shares_runtime():
       await asyncio.to_thread(worker_manager.release, model_id)
       await _clear_pending_train(owner)
+      await session_registry.forget(owner)
       if get_sampler_backend() == "vllm":
         await SamplingStore(store.redis).delete_if_empty(meta.pool(model_id))
   return {"status": "ok"}
