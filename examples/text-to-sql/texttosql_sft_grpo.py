@@ -4,9 +4,9 @@ See `README.md` for direct `uv run` commands.
 
 Common phase modes:
 - `phase=full`: run SFT, then RL
-- `phase=sft_only`: stop after SFT; saves `{preset}-sft` adapter for later
-- `phase=rl_only`: run RL only. If a `{preset}-sft` adapter was saved by a prior
-  sft_only run it's picked up automatically; otherwise RL starts from a fresh LoRA.
+- `phase=sft_only`: stop after SFT; saves `{preset}-sft` and prints its `tinker://` path
+- `phase=rl_only`: run RL only. Pass `sft_adapter_name=tinker://...` from a prior
+  `sft_only` run to resume from those weights; otherwise RL starts from a fresh LoRA.
 """
 
 from __future__ import annotations
@@ -89,8 +89,8 @@ async def run_sft_phase(
     datums = [ex["datum"] for ex in batch]
     active_tokens = sum(ex["active_tokens"] for ex in batch)
 
-    fwdbwd_future = await trainer.forward_backward_async(datums, "cross_entropy")
-    optim_future = await trainer.optim_step_async(types.AdamParams(learning_rate=config.sft.learning_rate, grad_clip_norm=config.grad_clip_norm))
+    fwdbwd_future = trainer.forward_backward(datums, "cross_entropy")
+    optim_future = trainer.optim_step(types.AdamParams(learning_rate=config.sft.learning_rate, grad_clip_norm=config.grad_clip_norm))
 
     fwdbwd = await bounded(fwdbwd_future, f"forward_backward sft step {local_step}")
     await bounded(optim_future, f"optim_step sft step {local_step}")
@@ -100,7 +100,7 @@ async def run_sft_phase(
     global_step = step_offset + local_step
     log_step("sft_train", global_step, loss=loss)
 
-    if local_step % config.sft.eval_every == 0 or local_step == config.sft.steps:
+    if (config.sft.eval_every > 0 and local_step % config.sft.eval_every == 0) or local_step == config.sft.steps:
       metrics = await snapshot_eval(trainer, f"texttosql_sft_s{local_step}", eval_examples)
       log_step("sft_eval", global_step, **metrics)
       log_progress("sft step", local_step, f"loss={loss:.4f} {format_eval_metrics(metrics)}")
@@ -131,15 +131,13 @@ async def run_rl_phase(
   sampling_params = types.SamplingParams(max_tokens=config.rl.max_tokens, temperature=config.rl.temperature)
   for local_step in range(1, config.rl.steps + 1):
     # --- Rollout: save weights, sample N completions per prompt, score them ---
-    sampler = await bounded(
-      trainer.save_weights_and_get_sampling_client_async(name=f"texttosql_rl_rollout_s{local_step}"), f"save_weights step {local_step}"
-    )
+    sampler = await bounded(trainer.save_weights_and_get_sampling_client(), f"save_weights step {local_step}")
     examples = next(batches)
 
     futures = []
     for ex in examples:
       prompt = types.ModelInput.from_ints(tokens=ex["prompt_tokens"])
-      futures.append(sampler.sample_async(prompt=prompt, num_samples=config.rl.samples_per_prompt, sampling_params=sampling_params))
+      futures.append(sampler.sample(prompt=prompt, num_samples=config.rl.samples_per_prompt, sampling_params=sampling_params))
     responses = await bounded(asyncio.gather(*futures), f"sampling step {local_step}")
 
     datums: list[types.Datum] = []
@@ -172,45 +170,46 @@ async def run_rl_phase(
     global_step = step_offset + local_step
     if not datums:
       log_step("rl_train", global_step, loss=0.0, reward=0.0, compile_rate=0.0, execution_match=0.0, similarity=0.0, num_rollouts=0)
-      continue
+    else:
+      # --- Train: one PPO+KL step on the scored rollouts ---
+      fwdbwd_future = trainer.forward_backward(
+        datums, config.rl.loss_fn, loss_fn_config={"clip_range": config.rl.clip_range, "kl_coeff": config.rl.kl_coeff}
+      )
+      optim_future = trainer.optim_step(types.AdamParams(learning_rate=config.rl.learning_rate, grad_clip_norm=config.grad_clip_norm))
+      fwdbwd = await bounded(fwdbwd_future, f"forward_backward step {local_step}")
+      await bounded(optim_future, f"optim_step step {local_step}")
 
-    # --- Train: one PPO+KL step on the scored rollouts ---
-    fwdbwd_future = await trainer.forward_backward_async(
-      datums, config.rl.loss_fn, loss_fn_config={"clip_range": config.rl.clip_range, "kl_coeff": config.rl.kl_coeff}
-    )
-    optim_future = await trainer.optim_step_async(types.AdamParams(learning_rate=config.rl.learning_rate, grad_clip_norm=config.grad_clip_norm))
-    fwdbwd = await bounded(fwdbwd_future, f"forward_backward step {local_step}")
-    await bounded(optim_future, f"optim_step step {local_step}")
+      # --- Log: best rollout sample, per-step metrics, periodic eval ---
+      best = max(rollouts, key=lambda r: (r["reward"], r["execution_match"], r["compile"]))
+      compile_str = "YES" if best["compile"] else "NO"
+      exec_str = "MATCH" if best["execution_match"] else "NO MATCH"
+      sqlite_str = f"\nSQLite:    {best['sqlite_error']}" if best["sqlite_error"] else ""
+      logging.info(
+        f"\n--- [RL Rollout Sample] ---\nQuestion: {best['question']}\n"
+        f"Predicted: {normalize_sql(best['predicted_sql'])}\nTarget:    {normalize_sql(best['target'])}\n"
+        f"Reward:    {best['reward']:.2f}\nCompile:   {compile_str}\nExecution: {exec_str}{sqlite_str}\n"
+      )
 
-    # --- Log: best rollout sample, per-step metrics, periodic eval ---
-    best = max(rollouts, key=lambda r: (r["reward"], r["execution_match"], r["compile"]))
-    compile_str = "YES" if best["compile"] else "NO"
-    exec_str = "MATCH" if best["execution_match"] else "NO MATCH"
-    sqlite_str = f"\nSQLite:    {best['sqlite_error']}" if best["sqlite_error"] else ""
-    logging.info(
-      f"\n--- [RL Rollout Sample] ---\nQuestion: {best['question']}\n"
-      f"Predicted: {normalize_sql(best['predicted_sql'])}\nTarget:    {normalize_sql(best['target'])}\n"
-      f"Reward:    {best['reward']:.2f}\nCompile:   {compile_str}\nExecution: {exec_str}{sqlite_str}\n"
-    )
+      loss = float(fwdbwd.metrics.get("loss:mean", 0.0))
+      reward = statistics.fmean(float(r["reward"]) for r in rollouts)
+      compile_rate = statistics.fmean(float(r["compile"]) for r in rollouts)
+      exec_rate = statistics.fmean(float(r["execution_match"]) for r in rollouts)
+      sim_rate = statistics.fmean(float(r["similarity"]) for r in rollouts)
+      log_step(
+        "rl_train",
+        global_step,
+        loss=loss,
+        reward=reward,
+        compile_rate=compile_rate,
+        execution_match=exec_rate,
+        similarity=sim_rate,
+        num_rollouts=len(rollouts),
+      )
+      log_progress(
+        "rl step", local_step, f"reward={reward:.3f} compile={compile_rate * 100:.1f}% exec={exec_rate * 100:.1f}% rollouts={len(rollouts)}"
+      )
 
-    loss = float(fwdbwd.metrics.get("loss:mean", 0.0))
-    reward = statistics.fmean(float(r["reward"]) for r in rollouts)
-    compile_rate = statistics.fmean(float(r["compile"]) for r in rollouts)
-    exec_rate = statistics.fmean(float(r["execution_match"]) for r in rollouts)
-    sim_rate = statistics.fmean(float(r["similarity"]) for r in rollouts)
-    log_step(
-      "rl_train",
-      global_step,
-      loss=loss,
-      reward=reward,
-      compile_rate=compile_rate,
-      execution_match=exec_rate,
-      similarity=sim_rate,
-      num_rollouts=len(rollouts),
-    )
-    log_progress("rl step", local_step, f"reward={reward:.3f} compile={compile_rate * 100:.1f}% exec={exec_rate * 100:.1f}% rollouts={len(rollouts)}")
-
-    if local_step % config.rl.eval_every == 0 or local_step == config.rl.steps:
+    if (config.rl.eval_every > 0 and local_step % config.rl.eval_every == 0) or local_step == config.rl.steps:
       metrics = await snapshot_eval(trainer, f"texttosql_rl_s{local_step}", eval_examples)
       log_step("rl_eval", global_step, **metrics)
       log_progress("rl eval", local_step, format_eval_metrics(metrics))
@@ -229,18 +228,21 @@ async def run_training(preset: str, metrics_path: Path) -> dict[str, float | str
   # otherwise a fresh LoRA that we'll train through SFT then RL.
   sft_state_name = f"{preset}-sft"
   final_state_name = f"{preset}-final"
-  training_client = await service_client.create_lora_training_client(
-    base_model=config.model.base_model,
-    rank=config.model.rank,
-    seed=config.seed,
-    train_mlp=True,
-    train_attn=True,
-    train_unembed=False,
-  )
   if config.phase == "rl_only" and config.sft_adapter_name:
-    load_future = await training_client.load_state_async(config.sft_adapter_name)
-    await load_future.result_async()
+    training_client = await service_client.create_training_client_from_state(
+      config.sft_adapter_name,
+      base_model=config.model.base_model,
+    )
     logging.info(f"rl_only: loaded SFT adapter {config.sft_adapter_name!r}")
+  else:
+    training_client = await service_client.create_lora_training_client(
+      base_model=config.model.base_model,
+      rank=config.model.rank,
+      seed=config.seed,
+      train_mlp=True,
+      train_attn=True,
+      train_unembed=False,
+    )
 
   before_metrics = await snapshot_eval(training_client, "texttosql_before", eval_examples)
   log_step("eval_baseline", 0, **before_metrics)
@@ -274,7 +276,6 @@ async def run_training(preset: str, metrics_path: Path) -> dict[str, float | str
     format_metric_chain("execution_match_not_exact", before_metrics, after_sft_metrics, after_rl_metrics, config.phase),
     format_metric_chain("similarity", before_metrics, after_sft_metrics, after_rl_metrics, config.phase),
   )
-  ml_logger.close()
 
   result: dict[str, float | str] = {
     "before_execution_match": before_metrics["execution_match"],
@@ -386,7 +387,7 @@ def format_metric_chain(name: str, before: EvalMetrics, after_sft: EvalMetrics, 
 # *** Eval + rollout helpers ***
 async def snapshot_eval(trainer: tinker.TrainingClient, alias: str, eval_examples: list[dict[str, Any]]) -> EvalMetrics:
   """Snapshot current weights to a sampler and run the eval loop against it."""
-  sampler = await trainer.save_weights_and_get_sampling_client_async(name=alias)
+  sampler = await bounded(trainer.save_weights_and_get_sampling_client(), f"save_weights eval {alias}")
   return await sample_eval_metrics(sampler, tokenizer, alias, eval_examples, max_tokens=config.dataset.eval_max_tokens, seed=config.seed)
 
 
@@ -417,14 +418,14 @@ async def sample_eval_metrics(
   """Sample current weights; SQL reward scoring and aggregation live in utils.rewards."""
   scores: list[dict[str, Any]] = []
   futures = [
-    sampler.sample_async(
+    sampler.sample(
       prompt=types.ModelInput.from_ints(tokens=example["prompt_tokens"]),
       num_samples=1,
       sampling_params=types.SamplingParams(max_tokens=max_tokens, seed=seed + idx, temperature=0.0),
     )
     for idx, example in enumerate(examples)
   ]
-  responses = await asyncio.gather(*futures)
+  responses = await bounded(asyncio.gather(*futures), f"eval sampling {alias}")
 
   for idx, (example, response) in enumerate(zip(examples, responses)):
     predicted_sql = tokenizer.decode(response.sequences[0].tokens if response.sequences else [], skip_special_tokens=True)
@@ -556,6 +557,14 @@ if __name__ == "__main__":
     api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"),
     base_url=config.base_url,
   )
-  tokenizer = AutoTokenizer.from_pretrained(config.model.tokenizer_name)
-
-  asyncio.run(run_training(preset, metrics_path))
+  ok = False
+  try:
+    tokenizer = AutoTokenizer.from_pretrained(config.model.tokenizer_name)
+    asyncio.run(run_training(preset, metrics_path))
+    ok = True
+  finally:
+    ml_logger.close()
+    try:
+      service_client.close("success" if ok else "errored").result()
+    except Exception:
+      pass

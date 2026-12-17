@@ -36,7 +36,7 @@ def main() -> None:
 
   paths = args.path if isinstance(args.path, list) else [args.path]
   client = ServiceClient(api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"), base_url=args.base_url)
-  samplers = [client.create_sampling_client(p) for p in paths]
+  samplers = [client.create_sampling_client(p).result() for p in paths]
   tokenizer = get_tokenizer(args.base_model)
 
   sampling_params = types.SamplingParams(temperature=0.0, max_tokens=256)
@@ -51,7 +51,7 @@ def main() -> None:
       chunk = data[i : i + batch_size]
       for s_idx, sampler in enumerate(samplers):
         tasks = [
-          sampler.sample_async(
+          sampler.sample(
             prompt=types.ModelInput.from_ints(tokens=tokenizer.encode(datum["prompt"], add_special_tokens=False)),
             num_samples=1,
             sampling_params=sampling_params,

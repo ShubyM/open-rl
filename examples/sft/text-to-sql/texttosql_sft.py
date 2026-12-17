@@ -107,10 +107,10 @@ async def run_training(config: Config, preset: str) -> dict[str, float | str]:
   ml_logger = ml_log.setup_logging(log_dir=str(log_dir), config=config, do_configure_logging_module=True)
   metrics_path = log_dir / "metrics.jsonl"
   client = tinker.ServiceClient(api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"), base_url=config.base_url)
-  server_model = await require_server(client, config.base_url, expected_model=config.base_model)
+  server_model = await require_server(client, config.base_url)
   logging.info("Server ready at %s | model=%s", config.base_url, server_model or "unset")
 
-  trainer = await client.create_lora_training_client_async(
+  trainer = await client.create_lora_training_client(
     base_model=config.base_model,
     rank=config.rank,
     seed=config.seed,
@@ -151,7 +151,7 @@ async def run_training(config: Config, preset: str) -> dict[str, float | str]:
   )
 
   before_sampler_path = trainer.save_weights_for_sampler(name="texttosql_before").result().path
-  before_sampler = client.create_sampling_client(before_sampler_path)
+  before_sampler = await client.create_sampling_client(before_sampler_path)
   before_exec, before_sim = await evaluate(
     before_sampler,
     tokenizer,
@@ -180,8 +180,8 @@ async def run_training(config: Config, preset: str) -> dict[str, float | str]:
     datums = [example["datum"] for example in batch]
     active_tokens = sum(example["active_tokens"] for example in batch)
 
-    fwdbwd_future = await trainer.forward_backward_async(datums, "cross_entropy")
-    optim_future = await trainer.optim_step_async(types.AdamParams(learning_rate=config.learning_rate, grad_clip_norm=config.grad_clip_norm))
+    fwdbwd_future = trainer.forward_backward(datums, "cross_entropy")
+    optim_future = trainer.optim_step(types.AdamParams(learning_rate=config.learning_rate, grad_clip_norm=config.grad_clip_norm))
     fwdbwd = await fwdbwd_future
     await optim_future
 
@@ -192,7 +192,7 @@ async def run_training(config: Config, preset: str) -> dict[str, float | str]:
     if step % config.eval_every == 0 or step == config.steps:
       alias = f"texttosql_s{step}"
       sampler_path = trainer.save_weights_for_sampler(name=alias).result().path
-      sampler = client.create_sampling_client(sampler_path)
+      sampler = await client.create_sampling_client(sampler_path)
       execution_match, sim = await evaluate(sampler, tokenizer, alias, eval_examples, max_tokens=config.eval_max_tokens, seed=config.seed)
       eval_exec.append(execution_match)
       eval_sim.append(sim)
@@ -209,6 +209,7 @@ async def run_training(config: Config, preset: str) -> dict[str, float | str]:
     loss_drop * 100,
   )
   ml_logger.close()
+  await client.close("success")
 
   return {
     "before_execution_match": before_exec,
@@ -222,7 +223,8 @@ async def run_training(config: Config, preset: str) -> dict[str, float | str]:
 
 async def require_server(service_client: tinker.ServiceClient, base_url: str, expected_model: str | None = None) -> str | None:
   try:
-    capabilities = await service_client.get_server_capabilities_async()
+    rest_client = tinker.RestClient(base_url=base_url, api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"))
+    capabilities = await rest_client.get_server_capabilities()
   except Exception as exc:
     raise RuntimeError(
       f"Open-RL server at {base_url} is not reachable.\nStart it with:  make server BASE_MODEL={expected_model or '<model-id>'}"
@@ -356,7 +358,7 @@ def build_examples(tokenizer, prompt_format: str, dataset_split, limit, require_
 async def evaluate_metrics(sampler, tokenizer, alias, examples, max_tokens: int, seed: int) -> dict[str, float]:
   execution_match, exact_match, execution_match_not_exact, similarity = 0.0, 0.0, 0.0, 0.0
   futures = [
-    sampler.sample_async(
+    sampler.sample(
       prompt=types.ModelInput.from_ints(tokens=example["prompt_tokens"]),
       num_samples=1,
       sampling_params=types.SamplingParams(max_tokens=max_tokens, seed=seed + idx, temperature=0.0),

@@ -1,11 +1,11 @@
 """Render the 4-panel text-to-SQL recipe figure from a metrics.jsonl.
 
 Usage:
-  cd examples/rl/text-to-sql
+  cd examples/text-to-sql
   uv run python -m utils.plot <metrics.jsonl>
 
   # From the repository root:
-  uv --project examples run python examples/rl/text-to-sql/utils/plot.py <metrics.jsonl>
+  uv --project examples run python examples/text-to-sql/utils/plot.py <metrics.jsonl>
 
 By default, the plot is written to curves.png next to the metrics file. Pass an
 optional output path to override it.
@@ -74,12 +74,19 @@ def plot_exec_match(ax: plt.Axes, rows: list[dict[str, Any]]) -> None:
   rl_y = [r["execution_match"] * 100 for r in rl_eval]
   if rl_x:
     ax.plot(rl_x, rl_y, "o-", color="crimson", markersize=7, label="RL phase (GRPO)")
-  start_label = "Post-SFT" if sft_eval else "Baseline"
-  ax.set_title(f"Held-out Exec Match: {start_label} {sft_final_exec * 100:.0f}% \u2192 RL {final_exec * 100:.0f}% (+{rl_gain:.0f}pt)")
+  if rl_eval:
+    start_label = "Post-SFT" if sft_eval else "Baseline"
+    ax.set_title(f"Held-out Exec Match: {start_label} {sft_final_exec * 100:.0f}% \u2192 RL {final_exec * 100:.0f}% ({rl_gain:+.0f}pt)")
+  elif sft_eval:
+    sft_gain = (sft_final_exec - baseline_exec) * 100
+    ax.set_title(f"Held-out Exec Match: Baseline {baseline_exec * 100:.0f}% \u2192 SFT {sft_final_exec * 100:.0f}% ({sft_gain:+.0f}pt)")
+  else:
+    ax.set_title(f"Held-out Exec Match: Baseline {baseline_exec * 100:.0f}%")
   ax.set_xlabel("Step")
   ax.set_ylabel("Exec match (%)")
   ax.grid(alpha=0.3)
-  ax.legend()
+  if baseline or sft_x or rl_x:
+    ax.legend()
 
 
 def plot_rl_reward(ax: plt.Axes, rows: list[dict[str, Any]]) -> None:
@@ -99,12 +106,12 @@ def plot_rl_reward(ax: plt.Axes, rows: list[dict[str, Any]]) -> None:
     ax.plot(xs, ewma_ys, "-", color="forestgreen", label=label)
     ax.axhline(0, color="gray", linewidth=0.5)
     ax.set_title(f"RL Reward ({'climbing' if end > start else 'falling'} {mult:.1f}x)")
+    ax.legend()
   else:
     ax.set_title("RL Reward (no data)")
   ax.set_xlabel("Step")
   ax.set_ylabel("Reward")
   ax.grid(alpha=0.3)
-  ax.legend()
 
 
 def plot_compile_rate(ax: plt.Axes, rows: list[dict[str, Any]]) -> None:
@@ -123,12 +130,12 @@ def plot_compile_rate(ax: plt.Axes, rows: list[dict[str, Any]]) -> None:
     ax.plot(xs, ys, "-", color="purple", alpha=0.3, label="Raw Compile")
     ax.plot(xs, ewma_ys, "-", color="purple", label=label)
     ax.set_title(f"Compile Rate ({direction})")
+    ax.legend()
   else:
     ax.set_title("Compile Rate (no data)")
   ax.set_xlabel("Step")
   ax.set_ylabel("Compile rate (%)")
   ax.grid(alpha=0.3)
-  ax.legend()
 
 
 def plot_training_loss(ax: plt.Axes, rows: list[dict[str, Any]]) -> None:
@@ -144,12 +151,12 @@ def plot_training_loss(ax: plt.Axes, rows: list[dict[str, Any]]) -> None:
     ys = [r["loss"] for r in loss_rows]
     ax.plot(xs, sma(ys, 5), "-", color="royalblue", label=label)
     ax.set_title(title)
+    ax.legend()
   else:
     ax.set_title("Training Loss (no data)")
   ax.set_xlabel("Step")
   ax.set_ylabel("Loss")
   ax.grid(alpha=0.3)
-  ax.legend()
 
 
 def render_recipe_plots(rows: list[dict[str, Any]], out_path: Path | str | None = None) -> plt.Figure:
@@ -171,14 +178,19 @@ def render_recipe_plots(rows: list[dict[str, Any]], out_path: Path | str | None 
   rl_gain = (final_exec - sft_final_exec) * 100
 
   fig, axes = plt.subplots(2, 2, figsize=(13, 9))
-  if sft_step_count:
+  if sft_step_count and rl_step_count:
     title = (
       f"Our run: {sft_step_count} SFT + {rl_step_count} RL steps | "
       f"{baseline_exec * 100:.0f}% \u2192 {sft_final_exec * 100:.0f}% (SFT) \u2192 {final_exec * 100:.0f}% (RL) "
-      f"| +{rl_gain:.0f}pt RL"
+      f"| {rl_gain:+.0f}pt RL"
+    )
+  elif sft_step_count:
+    sft_gain = (sft_final_exec - baseline_exec) * 100
+    title = (
+      f"Our run: {sft_step_count} SFT steps | {baseline_exec * 100:.0f}% baseline \u2192 {sft_final_exec * 100:.0f}% SFT | {sft_gain:+.0f}pt SFT"
     )
   else:
-    title = f"Our run: {rl_step_count} RL steps | {baseline_exec * 100:.0f}% baseline \u2192 {final_exec * 100:.0f}% RL | +{rl_gain:.0f}pt RL"
+    title = f"Our run: {rl_step_count} RL steps | {baseline_exec * 100:.0f}% baseline \u2192 {final_exec * 100:.0f}% RL | {rl_gain:+.0f}pt RL"
 
   fig.suptitle(title, fontsize=12, fontweight="bold")
 
@@ -202,8 +214,8 @@ def main() -> int:
   if len(sys.argv) < 2:
     print(
       "Usage:\n"
-      "  cd examples/rl/text-to-sql && uv run python -m utils.plot <metrics.jsonl> [out.png]\n"
-      "  uv --project examples run python examples/rl/text-to-sql/utils/plot.py <metrics.jsonl> [out.png]\n"
+      "  cd examples/text-to-sql && uv run python -m utils.plot <metrics.jsonl> [out.png]\n"
+      "  uv --project examples run python examples/text-to-sql/utils/plot.py <metrics.jsonl> [out.png]\n"
       "\n"
       "If [out.png] is omitted, the plot is written to curves.png next to the metrics file."
     )
@@ -217,6 +229,7 @@ def main() -> int:
     print(f"No rows or file not found at {path}")
     return 1
 
+  plt.switch_backend("Agg")
   render_recipe_plots(rows, out_path)
   return 0
 
