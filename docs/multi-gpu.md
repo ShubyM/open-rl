@@ -18,7 +18,8 @@ prefix-routed vLLM sampler replicas — the exact 8-GPU layout used by the
 | `openrl.trainer_backend` | `pytorch`, `automodel`, or image ref | `pytorch` | `automodel` runs NeMo Automodel (FSDP2 + context parallelism) for multi-GPU LoRA. |
 | `openrl.trainer_device_count` | `1`–`8` | `1` | GPUs claimed on one node for a single-node `torchrun` trainer (`openrl.trainer_gpus` is still accepted as a deprecated alias). |
 | `openrl.trainer_cp` | `1`–`8` | `1` | GPUs sharing one sequence (context parallelism); the remaining `trainer_device_count / trainer_cp` GPUs run data parallel. |
-| `openrl.sampler_replicas` | `1`–`8` | `1` | Single-GPU `vllm serve` Workloads behind a CPU dispatcher + prefix-aware router (Envoy + llm-d). |
+| `openrl.sampler_device_count` | `1`-`8` | `1` | GPUs claimed on one node per sampler replica for vLLM tensor parallelism (`VLLM_TENSOR_PARALLEL_SIZE`). |
+| `openrl.sampler_replicas` | `1`-`8` | `1` | `vllm serve` Workloads behind a CPU dispatcher + prefix-aware router (Envoy + llm-d); each replica claims `sampler_device_count` GPUs. |
 | `openrl.exclusive` | `true` / `false` | `false` | Dedicated trainer and sampler with no runtime sharing or GPU time-slicing. |
 | `openrl.recipe` | `rl` / `sft` | unset | `rl` starts sampler replicas together with the trainer instead of waiting for the first sample call. |
 
@@ -41,8 +42,11 @@ prefix-routed vLLM sampler replicas — the exact 8-GPU layout used by the
   fine-tuning (`openrl.fine_tuning_type=full`) is 1 GPU only.
 - **Single-node trainer (2–8 GPUs).** All trainer GPUs land on one node, and
   `openrl.trainer_cp` must divide `openrl.trainer_device_count`.
-- **1 GPU per sampler replica.** Samplers scale horizontally (`1`–`8` replicas),
-  not via tensor parallelism, so the model and its KV cache must fit one GPU.
+- **Multi-GPU samplers (`openrl.sampler_device_count > 1`).** Each sampler
+  replica defaults to 1 GPU and scales horizontally via `openrl.sampler_replicas`
+  (`1` to `8`). Set `openrl.sampler_device_count` (`2` to `8`) to shard a
+  sampler across GPUs on one node with vLLM tensor parallelism; this makes the
+  job exclusive (no runtime sharing or GPU time-slicing).
 - **Sampler exclusivity:**
   - **FFT:** `openrl.sampler_replicas > 1` requires `openrl.exclusive=true`.
   - **LoRA (`trainer_device_count > 1`):** already exclusive; all replicas serve
@@ -50,9 +54,9 @@ prefix-routed vLLM sampler replicas — the exact 8-GPU layout used by the
   - **LoRA (`trainer_device_count=1`, non-exclusive):** jobs on the same base
     model can share a multi-replica sampling pool (sized to the max
     `sampler_replicas` requested); each replica still holds its GPU exclusively.
-- **Kubernetes scheduler only.** `trainer_device_count > 1` and
-  `sampler_replicas > 1` require `OPEN_RL_WORKER_MANAGER=scheduler` (not
-  supported locally).
+- **Kubernetes scheduler only.** `trainer_device_count > 1`,
+  `sampler_device_count > 1`, and `sampler_replicas > 1` require
+  `OPEN_RL_WORKER_MANAGER=scheduler` (not supported locally).
 - **Automodel image.** `openrl.trainer_backend=automodel` pulls
   `OPEN_RL_AUTOMODEL_IMAGE` (default
   `ghcr.io/openrl-dev/openrl/automodel:latest`), separate from the default

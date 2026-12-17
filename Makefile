@@ -301,7 +301,7 @@ dashboard-apply:
 # Images published by .github/workflows/build-and-push.yml. The names must match
 # the manifests exactly or the pin silently does nothing.
 IMAGE_REPO     ?= ghcr.io/openrl-dev/openrl
-RELEASE_IMAGES ?= server api-server client scheduler tpu-trainer tpu-torchtitan-trainer tpu-sampler
+RELEASE_IMAGES ?= server api-server client scheduler automodel tpu-trainer tpu-torchtitan-trainer tpu-sampler
 # Gitignored; the release job uploads everything in here.
 DIST_DIR       ?= dist
 # Optional storage class and size for the shared volume (open-rl-shared-pvc);

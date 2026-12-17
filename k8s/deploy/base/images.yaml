@@ -3,6 +3,8 @@ images:
     kind: ConfigMap
   - path: data/dispatcher
     kind: ConfigMap
+  - path: data/automodel
+    kind: ConfigMap
   - path: data/envoy
     kind: ConfigMap
   - path: data/epp

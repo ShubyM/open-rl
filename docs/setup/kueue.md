@@ -6,7 +6,7 @@ Enable Kueue when you want cluster-level queueing, priority ordering, shared quo
 
 ## 1. Install Kueue
 
-Follow the [Kueue installation guide](https://kueue.sigs.k8s.io/docs/installation/) (tested with Kueue v0.21+ on Kubernetes 1.34+ with GA DRA).
+Follow the [Kueue installation guide](https://kueue.sigs.k8s.io/docs/installation/) (tested with Kueue v0.21+ on Kubernetes 1.34+ with GA DRA; GKE requires 1.35+ for DRA for GPUs).
 
 Kueue v0.21+ already enables pod and batch/job under integrations.frameworks, turns on the KueueDRAIntegration feature gate, includes non-system namespaces in managedJobsNamespaceSelector, and leaves manageJobsWithoutQueueName set to false. On v0.21+ with GPU DRA clusters, the only required change to kueue-manager-config (controller_manager_config.yaml) is adding resources.deviceClassMappings so Kueue counts DRA gpu.nvidia.com devices as nvidia.com/gpu (TPU-only clusters do not need deviceClassMappings). On older releases (Kueue v0.18+, where the gate was named DynamicResourceAllocation), also confirm pod, batch/job, and that feature gate are enabled.
 
@@ -142,7 +142,7 @@ spec:
 
 ### Mixed GPU + TPU Clusters
 
-To share one `LocalQueue` (`gang-lq` → `openrl-cq`) across GPU and TPU workloads (required for gang-scheduling hybrid GPU+TPU RL jobs):
+To share one `LocalQueue` (`openrl-lq` -> `openrl-cq`) across GPU and TPU workloads (required for gang-scheduling hybrid GPU+TPU RL jobs):
 
 1. Label both your Kueue GPU and TPU node pools with `openrl.io/enabled=true` and `openrl.io/kueue=true`.
 2. Add a `ResourceFlavor` per TPU `(accelerator, topology)` shape and put `google.com/tpu` in a **separate `resourceGroups` entry** on `openrl-cq` (replacing the GPU-only `openrl-cq` above).
