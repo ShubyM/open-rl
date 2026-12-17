@@ -104,7 +104,7 @@ def create_service_client(args: RunConfig) -> Any:
 
 def create_base_sampler_and_tokenizer(args: RunConfig) -> tuple[Any, Any]:
   client = create_service_client(args)
-  sampler = client.create_sampling_client(base_model=args.base_model)
+  sampler = client.create_sampling_client(base_model=args.base_model).result()
   tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name or args.base_model)
   return sampler, tokenizer
 
@@ -118,7 +118,7 @@ def create_trainer_and_tokenizer(args: RunConfig) -> tuple[Any, Any]:
     train_mlp=True,
     train_attn=True,
     train_unembed=False,
-  )
+  ).result()
   tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name or args.base_model)
   return trainer, tokenizer
 
@@ -147,7 +147,7 @@ def train(examples: list[dict[str, Any]], args: RunConfig, metrics_logger) -> tu
     if time.monotonic() >= deadline:
       break
 
-    sampler = trainer.save_weights_and_get_sampling_client(name=f"text_sql_rollout_{step}")
+    sampler = trainer.save_weights_and_get_sampling_client().result()
     offset = ((step - 1) * prompts_per_step) % len(train_rows)
     batch = train_rows[offset : offset + prompts_per_step]
     if len(batch) < prompts_per_step:
@@ -230,7 +230,7 @@ def train(examples: list[dict[str, Any]], args: RunConfig, metrics_logger) -> tu
       step=step,
     )
 
-  final_sampler = trainer.save_weights_and_get_sampling_client(name="text_sql_final")
+  final_sampler = trainer.save_weights_and_get_sampling_client().result()
   seconds = time.monotonic() - start
   train_metrics = {
     "train/steps": float(len(losses)),

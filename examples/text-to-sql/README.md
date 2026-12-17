@@ -26,9 +26,9 @@ sequenceDiagram
     participant Sampler as vLLM Sampler<br/>(GPU 0)
 
     Note over Client,Sampler: 1. Rollout Phase
-    Client->>APIServer: 1.1 Save current weights for sampler<br/>(save_weights_and_get_sampling_client_async)
+    Client->>APIServer: 1.1 Save current weights for sampler<br/>(save_weights_and_get_sampling_client)
     APIServer-->>Client: Acknowledged
-    Client->>APIServer: 1.2 Request N samples for prompt<br/>(sample_async)
+    Client->>APIServer: 1.2 Request N samples for prompt<br/>(sample)
     APIServer->>Sampler: 1.3 Forward generation request (API)
     Sampler-->>APIServer: 1.4 Return generated SQL completions
     APIServer-->>Client: Return samples to client
@@ -38,10 +38,10 @@ sequenceDiagram
     Client->>Client: 2.2 Calculate rewards & advantages
 
     Note over Client,Sampler: 3. Update Phase
-    Client->>APIServer: 3.1 Send data for Forward/Backward (Grads)<br/>(forward_backward_async)
+    Client->>APIServer: 3.1 Send data for Forward/Backward (Grads)<br/>(forward_backward)
     APIServer->>APIServer: Compute loss & gradients on GPU 1
     APIServer-->>Client: Acknowledged
-    Client->>APIServer: 3.2 Send request to step optimizer<br/>(optim_step_async)
+    Client->>APIServer: 3.2 Send request to step optimizer<br/>(optim_step)
     APIServer->>APIServer: Update weights on GPU 1
     APIServer-->>Client: Acknowledged
 ```
@@ -84,6 +84,9 @@ export TINKER_API_KEY=tml-dummy
 
 # Recommended to avoid Hugging Face rate limits
 # export HF_TOKEN="your_huggingface_token"
+
+# Optional: request an exclusive trainer + sampler gang when running with Kueue
+# export TINKER_TAGS="openrl.exclusive=true,openrl.recipe=rl"
 ```
 
 ### 2. Execute Training
@@ -156,6 +159,8 @@ If you want to experiment further, you can override default configurations by ap
 ```
 
 Common overrides:
+*   `model.base_model=Qwen/Qwen3-4B` (pair with `model.tokenizer_name=Qwen/Qwen3-4B`)
+*   `sft_adapter_name=tinker://...` (with `phase=rl_only`, using the path printed by a prior `phase=sft_only` run)
 *   `sft.steps=5`
 *   `sft.learning_rate=5e-5`
 *   `rl.steps=80`

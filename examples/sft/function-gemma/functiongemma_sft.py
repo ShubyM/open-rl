@@ -162,7 +162,7 @@ async def run_training(config: Config) -> None:
 
   # 3. Training setup
   client = tinker.ServiceClient(api_key=os.getenv("TINKER_API_KEY"), base_url=config.base_url)
-  trainer = await client.create_lora_training_client_async(base_model=config.base_model, rank=config.rank)
+  trainer = await client.create_lora_training_client(base_model=config.base_model, rank=config.rank)
   tokenizer = trainer.get_tokenizer()
   datums = [make_datum(tokenizer, ex) for ex in train_examples]
   active_tokens = sum(sum(d.loss_fn_inputs["weights"].tolist()) for d in datums)
@@ -171,25 +171,24 @@ async def run_training(config: Config) -> None:
 
   # 4. Baseline eval
   baseline_weights = trainer.save_weights_for_sampler(name="functiongemma_baseline").result()
-  sampler = client.create_sampling_client(baseline_weights.path)
+  sampler = await client.create_sampling_client(baseline_weights.path)
   before = eval_rate(tokenizer, sampler, eval_examples)
   print(f"[eval] baseline={before:.1%}")
 
   # 5. Train
   losses: list[float] = []
   for step in range(config.epochs):
-    fwdbwd, optim = await asyncio.gather(
-      trainer.forward_backward_async(datums, "cross_entropy"),
-      trainer.optim_step_async(types.AdamParams(learning_rate=5e-5)),
+    fwdbwd, _ = await asyncio.gather(
+      trainer.forward_backward(datums, "cross_entropy"),
+      trainer.optim_step(types.AdamParams(learning_rate=5e-5)),
     )
-    optim.result()
-    loss = float(fwdbwd.result().metrics.get("loss:sum", 0.0)) / active_tokens
+    loss = float(fwdbwd.metrics.get("loss:sum", 0.0)) / active_tokens
     losses.append(loss)
     print(f"[train] step={step + 1:02d}/{config.epochs} loss={loss:.6f}")
 
   # 6. Post-train eval and artifacts
   tuned_weights = trainer.save_weights_for_sampler(name="functiongemma_tuned").result()
-  sampler = client.create_sampling_client(tuned_weights.path)
+  sampler = await client.create_sampling_client(tuned_weights.path)
   after = eval_rate(tokenizer, sampler, eval_examples)
   print(f"[eval] tuned={after:.1%}")
   plot_metrics(losses, before, after, Path(config.plot_path))
