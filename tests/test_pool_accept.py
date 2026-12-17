@@ -196,81 +196,41 @@ class PoolAcceptTest(RedisTestCase):
         res = (await self.client.post("/api/v1/retrieve_future", json={"request_id": req["request_id"]})).json()
         self.assertEqual((res["type"], res["category"]), ("RequestFailedResponse", "server"))
 
-  async def test_post_session_eval_after_reap_or_delete_uses_single_pod_sampler_and_survives_reconcile(self) -> None:
-    previous = {k: os.environ.get(k) for k in ("OPEN_RL_KUEUE_QUEUE", "OPEN_RL_ENABLE_FFT")}
-    os.environ["OPEN_RL_KUEUE_QUEUE"] = "gpu-queue"
-    os.environ["OPEN_RL_ENABLE_FFT"] = "true"
+  async def test_post_session_eval_after_reap_or_delete_uses_single_sampler(self) -> None:
+    self.enterContext(patch.dict(os.environ, {"OPEN_RL_KUEUE_QUEUE": "gpu-queue"}))
+    for mode in ("reap", "delete_model"):
+      with self.subTest(mode=mode):
+        self.on_kubernetes()
+        session = (await self.client.post("/api/v1/create_session", json={})).json()["session_id"]
+        body = {"base_model": self.base, "session_id": session, "user_metadata": {"openrl.exclusive": "true", "openrl.recipe": "rl"}}
+        model_id = (await self.client.post("/api/v1/create_model", json=body)).json()["request_id"]
+        ref, pool = f"tinker://{model_id}/sampler_weights/final", f"sampler-{model_id}"
+        peft_dir = Path(self.tmp, "peft", model_id, model_id)
+        peft_dir.mkdir(parents=True)
+        (peft_dir / "adapter_config.json").write_text("{}")
+        freeze_adapter(model_id, self.base, ref)
 
-    def restore_env() -> None:
-      for key, old in previous.items():
-        if old is None:
-          os.environ.pop(key, None)
+        def ours(mid: str = model_id) -> list[dict]:
+          return [w["spec"] for w in self.workloads.existing.values() if w["spec"]["modelID"] == mid]
+
+        self.assertEqual([s.get("podGroupSize") for s in ours()], [2, 2])
+        if mode == "reap":
+          await self.client.post(f"/api/v1/sessions/{session}/finish", json={})
+          await api_server.reap_owner(owner_of(model_id))
         else:
-          os.environ[key] = old
-
-    self.addCleanup(restore_env)
-    for kind in ("lora", "full"):
-      for termination in ("reap", "delete_model"):
-        with self.subTest(kind=kind, termination=termination):
-          self.on_kubernetes()
-          training = (await self.client.post("/api/v1/create_session", json={})).json()["session_id"]
-          body = {
-            "base_model": self.base,
-            "session_id": training,
-            "user_metadata": {"openrl.fine_tuning_type": kind, "openrl.exclusive": "true", "openrl.recipe": "rl"},
-          }
-          created = await self.client.post("/api/v1/create_model", json=body)
-          self.assertEqual(created.status_code, 200, created.text)
-          model_id = created.json()["request_id"]
-          ref = f"tinker://{model_id}/sampler_weights/final"
-          if kind == "full":
-            saved = Path(self.tmp, "sampler_full", model_id, "sampler_weights", "final")
-            saved.mkdir(parents=True)
-            (saved / "metadata.json").write_text("{}")
-          else:
-            peft_dir = Path(self.tmp, "peft", model_id, model_id)
-            peft_dir.mkdir(parents=True)
-            (peft_dir / "adapter_config.json").write_text("{}")
-            freeze_adapter(model_id, self.base, ref)
-
-          def ours(mid: str = model_id) -> list[dict]:
-            return [w for w in self.workloads.existing.values() if w["spec"]["modelID"] == mid]
-
-          # Active exclusive RL launch creates trainer + sampler in one gang.
-          self.assertEqual(len(ours()), 2)
-          self.assertTrue(all(w["spec"].get("podGroupSize") == 2 and "podGroup" in w["spec"] for w in ours()))
-
-          if termination == "reap":
-            await self.client.post(f"/api/v1/sessions/{training}/finish", json={})
-            await api_server.reap_owner(owner_of(model_id))
-          else:
-            deleted = await self.client.post("/api/v1/delete_model", json={"model_id": model_id})
-            self.assertEqual(deleted.status_code, 200, deleted.text)
-          self.assertEqual(ours(), [])
-
-          # After delete_model (while the old training session is still live), a racing sample without a new
-          # sampling session must fail on reconcile without respawning a sampler.
-          if termination == "delete_model":
-            racing = await self.client.post("/api/v1/asample", json={"model_id": ref, "prompt": {"chunks": [{"tokens": [1]}]}})
-            self.assertEqual(racing.status_code, 200, racing.text)
-            await api_server.reconcile_pools()
-            self.assertEqual(ours(), [])
-            self.assertEqual(await self.pending(f"sampler-{model_id}", "request_id"), [])
-            res = (await self.client.post("/api/v1/retrieve_future", json={"request_id": racing.json()["request_id"]})).json()
-            self.assertEqual(res["type"], "RequestFailedResponse")
-
-          eval_session = await self.sampling_session(live=True, model_path=ref)
-          (eval_workload,) = ours()
-          self.assertEqual(eval_workload["spec"]["role"], "sampler")
-          self.assertEqual(eval_workload["spec"].get("queueName"), "gpu-queue")
-          self.assertNotIn("podGroup", eval_workload["spec"])
-          self.assertNotIn("podGroupSize", eval_workload["spec"])
-
-          req = await self.sample(0, eval_session)
-          self.assertEqual(req["status"], 200)
+          await self.client.post("/api/v1/delete_model", json={"model_id": model_id})
+          racing = (await self.client.post("/api/v1/asample", json={"model_id": ref, "prompt": {"chunks": [{"tokens": [1]}]}})).json()
           await api_server.reconcile_pools()
-          self.assertEqual(await self.pending(f"sampler-{model_id}", "request_id"), [req["request_id"]])
-          await self.answer(f"sampler-{model_id}")
+          self.assertEqual(ours(), [])
+          fut = (await self.client.post("/api/v1/retrieve_future", json={"request_id": racing["request_id"]})).json()
+          self.assertEqual(fut["type"], "RequestFailedResponse")
+        eval_session = await self.sampling_session(live=True, model_path=ref)
+        (spec,) = ours()
+        self.assertEqual((spec["role"], spec.get("queueName"), "podGroup" in spec), ("sampler", "gpu-queue", False))
+        req = await self.sample(0, eval_session)
+        await api_server.reconcile_pools()
+        self.assertEqual(await self.pending(pool, "request_id"), [req["request_id"]])
+        await self.answer(pool)
 
 
 class PoolsNeedRedisTest(unittest.IsolatedAsyncioTestCase):

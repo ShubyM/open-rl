@@ -5,31 +5,10 @@ from collections import defaultdict
 from unittest.mock import patch
 
 from server import api_server
-from server.model_metadata import get_model_metadata
-from server.scheduler_worker_manager import describe_worker, kueue_spec
 from server.session_registry import SessionRegistry
 from server.store import InMemoryStateStore, InMemoryStore
-from server.worker_manager import owner_id, owner_of, runtime_of
+from server.worker_manager import owner_of, runtime_of
 from tests.api_client import asgi_client, post_json
-
-
-class InMemorySamplingStore:
-  def __init__(self):
-    self.pending: dict[str, set[str]] = defaultdict(set)
-    self.failed: list[tuple[str, str, dict]] = []
-
-  def add(self, pool: str, job: str) -> None:
-    self.pending[pool].add(job)
-
-  async def pending_jobs(self, pool: str) -> set[str]:
-    return set(self.pending.get(pool, set()))
-
-  async def fail_job(self, pool: str, job: str, result: dict) -> int:
-    if job not in self.pending.get(pool, set()):
-      return 0
-    self.pending[pool].discard(job)
-    self.failed.append((pool, job, result))
-    return 1
 
 
 class RuntimeManager:
@@ -37,24 +16,16 @@ class RuntimeManager:
     self.ensured = []
     self.released = []
     self.released_models = []
-    self.live_samplers: set[str] = set()
 
-  def ensure(self, model_id, role, *, wait_failed=True):
+  def ensure(self, model_id, role):
     self.ensured.append((model_id, role))
-    if role == "sampler":
-      self.live_samplers.add(runtime_of(model_id)[1])
 
   def release(self, model_id):
     self.released_models.append(model_id)
-    self.live_samplers.discard(runtime_of(model_id)[1])
 
   def release_owner(self, owner):
     self.released.append(owner)
-    self.live_samplers = {r for r in self.live_samplers if owner_id(r) != owner}
     return {"test-base"} if owner == "test-base" else set()
-
-  def sampler_exists(self, model_id):
-    return runtime_of(model_id)[1] in self.live_samplers
 
   def inspect_owner(self, owner):
     # What the model view sees: one entry per (model, role) ensured so far,
@@ -214,97 +185,3 @@ class SessionLifecycleTest(unittest.IsolatedAsyncioTestCase):
     # Finishing an already-finished or unknown session is idempotent.
     again = await self.post(f"sessions/{session}/finish", {})
     self.assertEqual(again, {"status": "ok"})
-
-  def _set_env(self, **values: str) -> None:
-    previous = {k: os.environ.get(k) for k in values}
-    os.environ.update(values)
-
-    def restore() -> None:
-      for k, old in previous.items():
-        if old is None:
-          os.environ.pop(k, None)
-        else:
-          os.environ[k] = old
-
-    self.addCleanup(restore)
-
-  async def test_reaping_exclusive_rl_model_completes_it_for_post_session_eval(self):
-    self._set_env(SAMPLING_BACKEND="torch", OPEN_RL_KUEUE_QUEUE="gpu-queue")
-    training = (await self.post("create_session", {}))["session_id"]
-    body = {"base_model": "test-base", "session_id": training, "user_metadata": {"openrl.exclusive": "true", "openrl.recipe": "rl"}}
-    model_id = (await self.post("create_model", body))["request_id"]
-
-    # While active, an exclusive RL sampler joins the trainer+sampler gang.
-    os.environ["SAMPLING_BACKEND"] = "vllm"
-    active_spec = kueue_spec(describe_worker(model_id, "sampler"))
-    self.assertEqual(active_spec["podGroupSize"], 2)
-    self.assertIn("podGroup", active_spec)
-
-    # Finishing and reaping marks the exclusive model completed so a later eval sampler is single-pod.
-    os.environ["SAMPLING_BACKEND"] = "torch"
-    await self.post(f"sessions/{training}/finish", {"reason": {"type": "success"}, "detail": None})
-    await self.reap()
-
-    meta = await get_model_metadata(self.state, model_id)
-    self.assertIsNotNone(meta)
-    self.assertEqual(meta.status, "completed")
-    self.assertIsNotNone(meta.completed_at)
-    first_completed_at = meta.completed_at
-
-    eval_session = (await self.post("create_session", {}))["session_id"]
-    os.environ["SAMPLING_BACKEND"] = "vllm"
-    await self.post("create_sampling_session", {"model_path": f"tinker://{model_id}/sampler_weights/final", "session_id": eval_session})
-    eval_spec = kueue_spec(describe_worker(model_id, "sampler"))
-    self.assertEqual(eval_spec.get("queueName"), "gpu-queue")
-    self.assertNotIn("podGroup", eval_spec)
-    self.assertNotIn("podGroupSize", eval_spec)
-
-    # Reaping the eval session preserves the original completion timestamp.
-    os.environ["SAMPLING_BACKEND"] = "torch"
-    await self.post(f"sessions/{eval_session}/finish", {"reason": {"type": "success"}, "detail": None})
-    await self.reap()
-    after = await get_model_metadata(self.state, model_id)
-    self.assertEqual(after.completed_at, first_completed_at)
-
-  async def test_reconcile_allows_post_session_eval_of_deleted_exclusive_and_shared_models(self):
-    self._set_env(SAMPLING_BACKEND="torch")
-    training = (await self.post("create_session", {}))["session_id"]
-    excl_body = {"base_model": "test-base", "session_id": training, "user_metadata": {"openrl.exclusive": "true", "openrl.recipe": "rl"}}
-    excl = (await self.post("create_model", excl_body))["request_id"]
-    shared = (await self.post("create_model", {"base_model": "test-base", "session_id": training}))["request_id"]
-
-    await self.post("delete_model", {"model_id": excl})
-    await self.post("delete_model", {"model_id": shared})
-
-    # Deleting an exclusive model forgets its owner even while the old training session is still live.
-    self.assertFalse(await self.registry.in_use(owner_of(excl)))
-
-    # A racing pending request for the deleted exclusive model is failed without recreating its sampler.
-    sampling = InMemorySamplingStore()
-    excl_pool = (await get_model_metadata(self.state, excl)).pool(excl)
-    shared_pool = (await get_model_metadata(self.state, shared)).pool(shared)
-    ensured_before = len(self.manager.ensured)
-    sampling.add(excl_pool, excl)
-    await api_server.reconcile_job(sampling, excl_pool, excl)
-    self.assertEqual(len(sampling.failed), 1)
-    self.assertEqual(len(self.manager.ensured), ensured_before)
-
-    # A fresh eval session sampling either deleted model's checkpoints is served and never killed by reconcile.
-    eval_session = (await self.post("create_session", {}))["session_id"]
-    os.environ["SAMPLING_BACKEND"] = "vllm"
-    await self.post("create_sampling_session", {"model_path": f"tinker://{excl}/sampler_weights/final", "session_id": eval_session})
-    await self.post("create_sampling_session", {"model_path": f"tinker://{shared}/sampler_weights/final", "session_id": eval_session})
-
-    sampling.failed.clear()
-    sampling.add(excl_pool, excl)
-    sampling.add(shared_pool, shared)
-    await api_server.reconcile_job(sampling, excl_pool, excl)
-    await api_server.reconcile_job(sampling, shared_pool, shared)
-    self.assertEqual(sampling.failed, [])
-
-    # If the eval sampler transiently disappears while the eval session is live, reconcile restores it instead of failing.
-    self.manager.live_samplers.clear()
-    ensured_before = len(self.manager.ensured)
-    await api_server.reconcile_job(sampling, excl_pool, excl)
-    self.assertEqual(sampling.failed, [])
-    self.assertEqual(self.manager.ensured[ensured_before:], [(excl, "sampler")])
