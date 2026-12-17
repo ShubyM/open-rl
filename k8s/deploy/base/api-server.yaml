@@ -77,6 +77,12 @@ spec:
               name: open-rl-images
               key: dispatcher
               optional: true
+        - name: OPEN_RL_AUTOMODEL_IMAGE
+          valueFrom:
+            configMapKeyRef:
+              name: open-rl-images
+              key: automodel
+              optional: true
         - name: OPEN_RL_ENVOY_IMAGE
           valueFrom:
             configMapKeyRef:

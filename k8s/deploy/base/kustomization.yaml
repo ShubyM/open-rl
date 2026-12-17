@@ -22,6 +22,7 @@ configMapGenerator:
     literals:
       - worker=ghcr.io/openrl-dev/openrl/server:latest
       - dispatcher=ghcr.io/openrl-dev/openrl/api-server:latest
+      - automodel=ghcr.io/openrl-dev/openrl/automodel:latest
       - envoy=docker.io/envoyproxy/envoy:distroless-v1.33.2
       - epp=ghcr.io/llm-d/llm-d-router-endpoint-picker:v0.11.0
       - tpu-trainer=ghcr.io/openrl-dev/openrl/tpu-trainer:latest
