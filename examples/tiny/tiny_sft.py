@@ -98,7 +98,7 @@ def main(config: Config) -> None:
     # Qwen2.5-0.5B ties lm_head to embed_tokens; LoRA on the tied head trips a
     # PEFT warning and vLLM cannot load lm_head adapter weights at all.
     train_unembed=False,
-  )
+  ).result()
   # Progress and diagnosis live on the server. While a call below blocks, this
   # tells you what the cluster is doing for this model.
   print(f"[tiny-sft] model_id={trainer.model_id}")
@@ -139,7 +139,7 @@ def main(config: Config) -> None:
     raise RuntimeError(f"Expected loss_drop >= {config.min_loss_drop:.1%}, got {loss_drop:.1%}")
 
   if config.sample_after_train:
-    sampler = trainer.save_weights_and_get_sampling_client()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
     result = sampler.sample(
       prompt=types.ModelInput.from_ints(tokenizer.encode(config.prompt, add_special_tokens=False)),
       num_samples=1,

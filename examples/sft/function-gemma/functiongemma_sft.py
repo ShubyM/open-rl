@@ -149,7 +149,7 @@ async def run_training(config: Config) -> None:
   if config.ci and not os.getenv("HF_TOKEN"):
     raise RuntimeError("CI mode requires HF_TOKEN")
 
-  capabilities = require_server(config.base_url, expected_model=config.base_model)
+  capabilities = require_server(config.base_url)
   print(f"Server ready at {config.base_url} | model={capabilities.get('default_model') or 'unset'}")
 
   # 2. Data

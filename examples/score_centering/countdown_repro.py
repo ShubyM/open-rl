@@ -327,7 +327,7 @@ def run(cfg: ReproConfig) -> None:
     base_model=cfg.base_model,
     seed=cfg.seed,
     user_metadata=user_metadata,
-  )
+  ).result()
   print(f"[countdown-repro] model_id={trainer.model_id} method={cfg.method} metadata={user_metadata}")
 
   rng = random.Random(cfg.seed)
@@ -337,7 +337,7 @@ def run(cfg: ReproConfig) -> None:
   try:
     tokenizer = trainer.get_tokenizer()
     for step in range(1, cfg.steps + 1):
-      sampler = trainer.save_weights_and_get_sampling_client(record_stability_info=use_stability_cache)
+      sampler = trainer.save_weights_and_get_sampling_client(record_stability_info=use_stability_cache).result()
       problems = [generate_countdown_problem(rng) for _ in range(cfg.prompts_per_step)]
       prompt_token_lists = [tokenizer.encode(format_countdown_prompt(nums, target), add_special_tokens=True) for nums, target in problems]
 

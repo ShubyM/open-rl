@@ -178,7 +178,7 @@ pools with `openrl.io/enabled=true`, and deploy `openrl-lora.yaml` (or
 Workers default to GPU unless `tpu` is set, and GPU and TPU LoRA jobs on the
 same base model use separate shared runtimes (see
 [Choosing an accelerator](../configuration.md#choosing-an-accelerator)).
-If [Kueue gang scheduling](../designs/019-kueue-gang-scheduling.md) (`OPEN_RL_KUEUE_QUEUE`) is enabled for GPU workloads, TPU workloads automatically stay off the Kueue queue and land on TPU nodes without `openrl.io/kueue=true`; do not label TPU nodes with `openrl.io/kueue=true`.
+If [Kueue gang scheduling](kueue.md) (`OPEN_RL_KUEUE_QUEUE`) is enabled, single-host TPU and mixed GPU/TPU workloads share the same `openrl.io/kueue=true` node partitioning as GPU workloads; see [Kueue setup](kueue.md) for configuring separate GPU and TPU `resourceGroups`.
 
 ## Cleanup
 

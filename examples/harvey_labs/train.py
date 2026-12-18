@@ -59,7 +59,7 @@ async def evaluate(config: rl_train.Config, model_path: str | None = None, batch
   if test_dataset is None:
     raise ValueError("No eval tasks configured; set eval_tasks > 0 and omit task=.")
   client = tinker.ServiceClient(base_url=config.base_url)
-  sampling_client = (
+  sampling_client = await (
     client.create_sampling_client(model_path=model_path) if model_path else client.create_sampling_client(base_model=config.model_name)
   )
   evaluator = RLTestSetEvaluator(test_dataset, max_tokens=config.max_tokens)
