@@ -618,8 +618,15 @@ class ExclusiveMetadataTest(ApiServerTest):
     self.assertEqual(rejected.status_code, 400)
     self.assertIn("openrl.fft_cpu_offload=true", rejected.json()["error"])
 
-    gpu_meta = self.create_fft(**{"openrl.fft_cpu_offload": "true"})
+    gpu_meta = self.create_fft(**{"openrl.exclusive": "false", "openrl.fft_cpu_offload": "true"})
     self.assertTrue(gpu_meta["full_config"]["cpu_offload"])
+    with patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}):
+      excl = self.post(
+        "create_model",
+        {"base_model": "m", "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.exclusive": "true", "openrl.fft_cpu_offload": "true"}},
+      )
+    self.assertEqual(excl.status_code, 400)
+    self.assertIn("openrl.fft_cpu_offload=true", excl.json()["error"])
 
   def test_tpu_fft_restore_commands_carry_resolved_full_config(self) -> None:
     ckpt = {"is_lora": False, "base_model": "m"}
@@ -888,7 +895,7 @@ class TrainerBackendTest(ApiServerTest):
       self.assertEqual(gpu_tp.status_code, 200, gpu_tp.text)
       self.assertFalse(self.metadata(gpu_tp.json()["request_id"])["full_config"]["cpu_offload"])
 
-      # Explicit fft_cpu_offload still wins, and single-device shared GPU FFT still defaults cpu_offload=True.
+      # Explicit fft_cpu_offload=true is rejected on multi-device jobs (time-slicing is off), and shared GPU FFT defaults to True.
       explicit = self.post(
         "create_model",
         {
@@ -896,8 +903,7 @@ class TrainerBackendTest(ApiServerTest):
           "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.sampler_device_count": "4", "openrl.fft_cpu_offload": "true"},
         },
       )
-      self.assertEqual(explicit.status_code, 200, explicit.text)
-      self.assertTrue(self.metadata(explicit.json()["request_id"])["full_config"]["cpu_offload"])
+      self.assertEqual(explicit.status_code, 400, explicit.text)
 
       shared = self.post("create_model", {"base_model": "Qwen/Qwen3-8B", "user_metadata": {"openrl.fine_tuning_type": "full"}})
       self.assertEqual(shared.status_code, 200, shared.text)

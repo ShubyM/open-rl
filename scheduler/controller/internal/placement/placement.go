@@ -176,8 +176,9 @@ func (c *Claim) Owners() int {
 
 // Fleet is everything placement decides against.
 type Fleet struct {
-	Nodes  map[string]*Node
-	Claims map[string]*Claim
+	Nodes          map[string]*Node
+	Claims         map[string]*Claim
+	NoCapacityHint string
 }
 
 // NewFleet returns an empty Fleet.
@@ -412,6 +413,9 @@ func Explain(req Request, fleet *Fleet, detail string) string {
 	case len(pools) == 0:
 		if nodes, _ := fleet.Capacity(req.Type); nodes == 0 {
 			reason = fmt.Sprintf("NoCapacity: no enabled node has %s devices", req.Type)
+			if fleet.NoCapacityHint != "" {
+				reason += " (" + fleet.NoCapacityHint + ")"
+			}
 		} else {
 			reason = fmt.Sprintf("NoCapacity: no enabled node accepts %s workers", req.Role)
 		}

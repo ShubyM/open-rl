@@ -164,9 +164,14 @@ class SessionLifecycleTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(await self.registry.in_use("test-base"))
     self.assertEqual(await self.registry.owners(), ["test-base"])
 
-  async def test_a_heartbeat_for_an_unknown_session_opens_it(self):
-    await self.registry.heartbeat("after-a-wiped-store")
-    self.assertTrue(await self.registry.live("after-a-wiped-store"))
+  async def test_a_heartbeat_does_not_open_an_unknown_or_finished_session(self):
+    self.assertFalse(await self.registry.heartbeat("unknown"))
+    self.assertFalse(await self.registry.live("unknown"))
+
+    session = (await self.post("create_session", {"user_metadata": {"openrl.exclusive": "true"}}))["session_id"]
+    await self.post(f"sessions/{session}/finish", {})
+    await self.post("session_heartbeat", {"session_id": session})
+    self.assertFalse(await self.registry.live(session))
 
   async def test_finishing_a_session_releases_its_workers(self):
     self.enterContext(patch.dict(os.environ, {"SAMPLING_BACKEND": "torch"}))

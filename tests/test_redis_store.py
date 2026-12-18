@@ -146,9 +146,10 @@ class RedisFutureTest(unittest.IsolatedAsyncioTestCase):
   async def test_values_expire_and_sets_hold_members(self) -> None:
     await self.state.set_value("k", "v", ttl_seconds=60)
     self.assertEqual(await self.state.get_value("k"), "v")
-    await self.state.set_value("k", "v", ttl_seconds=0.2)
+    self.assertTrue(await self.state.expire_value("k", 0.2))
     await asyncio.sleep(0.5)
     self.assertIsNone(await self.state.get_value("k"))
+    self.assertFalse(await self.state.expire_value("k", 60))
 
     await self.state.add_to_set("s", "a")
     await self.state.add_to_set("s", "b")
@@ -207,9 +208,10 @@ class InMemoryStoreTest(unittest.IsolatedAsyncioTestCase):
   async def test_values_expire_and_sets_hold_members(self) -> None:
     await self.state.set_value("k", "v", ttl_seconds=60)
     self.assertEqual(await self.state.get_value("k"), "v")
-    await self.state.set_value("k", "v", ttl_seconds=0.2)
+    self.assertTrue(await self.state.expire_value("k", 0.2))
     await asyncio.sleep(0.5)
     self.assertIsNone(await self.state.get_value("k"))
+    self.assertFalse(await self.state.expire_value("k", 60))
 
     await self.state.add_to_set("s", "a")
     await self.state.add_to_set("s", "b")

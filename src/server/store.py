@@ -272,6 +272,11 @@ class StateStore(ABC):
     pass
 
   @abstractmethod
+  async def expire_value(self, key: str, ttl_seconds: float) -> bool:
+    """Reset a live key's expiry. Returns False if the key does not exist."""
+    pass
+
+  @abstractmethod
   async def get_value(self, key: str) -> str | None:
     """Fetch a string value by key."""
     pass
@@ -344,6 +349,12 @@ class InMemoryStateStore(StateStore):
     if ttl_seconds is not None:
       self.expiries[key] = time.monotonic() + ttl_seconds
 
+  async def expire_value(self, key: str, ttl_seconds: float) -> bool:
+    if self.get_value_sync(key) is None:
+      return False
+    self.expiries[key] = time.monotonic() + ttl_seconds
+    return True
+
   async def get_value(self, key: str) -> str | None:
     return self.get_value_sync(key)
 
@@ -404,6 +415,9 @@ class RedisStateStore(StateStore):
 
   async def set_value(self, key: str, value: str, ttl_seconds: float | None = None) -> None:
     await self.redis.set(key, value, px=None if ttl_seconds is None else int(ttl_seconds * 1000))
+
+  async def expire_value(self, key: str, ttl_seconds: float) -> bool:
+    return bool(await self.redis.pexpire(key, int(ttl_seconds * 1000)))
 
   async def get_value(self, key: str) -> str | None:
     return await self.redis.get(key)

@@ -212,11 +212,22 @@ func productOf(device *resourcev1.Device) string {
 // label. Keeping all live claims visible lets repair/reporting handle an
 // existing worker on a newly-relabeled node; placement only selects claims
 // whose node is in filtered.Nodes.
-func fleetForWorkload(fleet *placement.Fleet, queued bool) *placement.Fleet {
+func fleetForWorkload(fleet *placement.Fleet, queued bool, accelType string) *placement.Fleet {
 	filtered := &placement.Fleet{Nodes: map[string]*placement.Node{}, Claims: fleet.Claims}
+	hasEligibleType, hasExcludedType := false, false
 	for name, n := range fleet.Nodes {
 		if n.KueueManaged == queued {
 			filtered.Nodes[name] = n
+			hasEligibleType = hasEligibleType || n.Type == accelType
+		} else if n.Type == accelType {
+			hasExcludedType = true
+		}
+	}
+	if !hasEligibleType && hasExcludedType {
+		if queued {
+			filtered.NoCapacityHint = "no matching node is labeled " + NodeLabelKueue + "=true"
+		} else {
+			filtered.NoCapacityHint = "all matching nodes are labeled " + NodeLabelKueue + "=true"
 		}
 	}
 	return filtered

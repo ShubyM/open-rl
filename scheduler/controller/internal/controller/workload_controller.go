@@ -125,7 +125,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	request := requestFrom(&worker)
-	eligibleFleet := fleetForWorkload(fleet, worker.Spec.QueueName != "")
+	eligibleFleet := fleetForWorkload(fleet, worker.Spec.QueueName != "", request.Type)
 	if request.Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
 		return r.placeTPU(ctx, &worker, request, eligibleFleet)
 	}
@@ -189,7 +189,27 @@ func (r *WorkloadReconciler) handleLostPod(ctx context.Context, worker *openrlv1
 		}
 		return true, ctrl.Result{}, nil
 	}
-	if reason := lostPodReason(worker, pod); reason != "" {
+	reason := lostPodReason(worker, pod)
+	if reason == "" && pod != nil && pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded && pod.Spec.NodeName != "" {
+		var node corev1.Node
+		err := r.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return true, ctrl.Result{}, fmt.Errorf("read node %s: %w", pod.Spec.NodeName, err)
+		}
+		if apierrors.IsNotFound(err) {
+			if liveErr := r.fleetReader().Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node); liveErr == nil {
+				// The Node informer filters to openrl.io/enabled=true, so only a still-labeled node is cache lag.
+				if node.Labels[NodeLabelEnabled] == "true" {
+					return true, ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+				}
+			} else if !apierrors.IsNotFound(liveErr) {
+				return true, ctrl.Result{}, fmt.Errorf("read node %s: %w", pod.Spec.NodeName, liveErr)
+			} else {
+				reason = fmt.Sprintf("node %s no longer exists", pod.Spec.NodeName)
+			}
+		}
+	}
+	if reason != "" {
 		if pod != nil {
 			return true, ctrl.Result{}, r.fail(ctx, worker, "Preempted", reason)
 		}
@@ -1027,6 +1047,22 @@ func (r *WorkloadReconciler) fail(ctx context.Context, worker *openrlv1alpha1.Wo
 	})
 }
 
+func workerExitedCleanly(worker *openrlv1alpha1.Workload, pod *corev1.Pod) bool {
+	if pod.Status.Phase == corev1.PodSucceeded {
+		return true
+	}
+	if pod.Spec.RestartPolicy != corev1.RestartPolicyOnFailure && pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
+		return false
+	}
+	name := workerContainerName(worker)
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == name && cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func lostPodReason(worker *openrlv1alpha1.Workload, pod *corev1.Pod) string {
 	if pod != nil {
 		for _, c := range pod.Status.Conditions {
@@ -1039,6 +1075,9 @@ func lostPodReason(worker *openrlv1alpha1.Workload, pod *corev1.Pod) string {
 				}
 				return string(corev1.DisruptionTarget)
 			}
+		}
+		if worker.Spec.PodGroup != "" && workerExitedCleanly(worker, pod) {
+			return "gang member pod exited cleanly (exit code 0)"
 		}
 	}
 	nonRetriable := worker.Status.PlacedAt != nil || (worker.Spec.PodGroup != "" && worker.Status.PodName != "")
