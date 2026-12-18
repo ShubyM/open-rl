@@ -154,7 +154,7 @@ build_one() {
     echo "[e2e] build ${name} (overlay on ${base}) -> ${ref}"
     (cd "$REPO_ROOT" && docker buildx build --builder "$BUILDER" --progress=plain --provenance=false \
       -f src/server/Dockerfile.overlay --target "$stage" \
-      --build-arg "BASE_IMAGE=${base}" --build-arg "OPEN_RL_VERSION=${TAG}" -t "$ref" --push .)
+      --build-arg "BASE_IMAGE=${base}" --build-arg "OPEN_RL_VERSION=${TAG}" -t "$ref" -t "${REGISTRY}/${name}:${dhash}" --push .)
   else
     echo "[e2e] build ${name} (full, ${dhash}) -> ${ref}"
     (cd "$REPO_ROOT" && docker buildx build --builder "$BUILDER" --progress=plain --provenance=false \

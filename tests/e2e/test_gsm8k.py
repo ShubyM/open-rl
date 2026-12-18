@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import statistics
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,6 +18,8 @@ import pytest
 from tests.e2e.helpers import MODEL_ID_RE, accel, base_url, build_tags, delete_model, log_root, model_name, scoped_tags, steps
 
 pytestmark = pytest.mark.e2e
+
+BASELINES_PATH = Path(__file__).with_name("baselines.json")
 
 # Trainer->sampler parity tolerances: (max_|kl_v1|, max_kl_v2, max_logprob_diff).
 PRECISION_BOUNDS: dict[tuple[str, str], tuple[float, float, float]] = {
@@ -119,6 +122,35 @@ def run_gsm8k(name: str, *, mode: str = "lora", **metadata: str) -> list[dict[st
   return [json.loads(line) for line in (log_dir / "metrics.jsonl").read_text().splitlines() if line.strip()]
 
 
+def check_baseline(key: str, measured: dict[str, float], path: Path = BASELINES_PATH) -> str:
+  """Compare measured GSM8K metrics against a recorded baseline (or update it when UPDATE_BASELINES=1)."""
+  data: dict[str, Any] = json.loads(path.read_text()) if path.exists() else {}
+  if os.getenv("UPDATE_BASELINES") == "1":
+    prev = data.get(key, {})
+    entry: dict[str, Any] = {
+      "hardware": os.getenv("HARDWARE") or prev.get("hardware") or accel(),
+      **{k: round(v, 5) if "kl" in k else round(v, 3) for k, v in measured.items()},
+    }
+    data[key] = entry
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return " (baseline updated)"
+
+  base = data.get(key)
+  if not isinstance(base, dict):
+    return ""
+
+  kl_limit = max(float(base["kl_v2_max"]) * 4.0, 0.005)
+  assert measured["kl_v2_max"] <= kl_limit, (
+    f"{key}: kl_v2 regressed vs baseline ({measured['kl_v2_max']:.5f} > {kl_limit:.5f}, base {base['kl_v2_max']:.5f})"
+  )
+  if "warm_step_s" in measured and "warm_step_s" in base and (os.getenv("CHECK_PERF") == "1" or os.getenv("HARDWARE") == base.get("hardware")):
+    step_limit = float(base["warm_step_s"]) * 1.5
+    assert measured["warm_step_s"] <= step_limit, (
+      f"{key}: warm step regressed ({measured['warm_step_s']:.1f}s > {step_limit:.1f}s, base {base['warm_step_s']:.1f}s)"
+    )
+  return f" [base({base.get('hardware', '?')}): kl_v2={base['kl_v2_max']:.5f} warm={base.get('warm_step_s', '-')}s]"
+
+
 def check_gsm8k(mode: str) -> None:
   label = f"gsm8k_{mode} ({model_name()})"
   rows = run_gsm8k(f"gsm8k_{mode}", mode=mode)
@@ -171,9 +203,27 @@ def check_gsm8k(mode: str) -> None:
     med = statistics.median(warm_s)
     assert max(warm_s) <= max(med * 1.8, med + 15.0), f"{label}: TPU warm-step spike {max(warm_s):.2f}s vs median {med:.2f}s"
 
-  warm_str = f"{statistics.median(warm_s):.1f}s" if warm_s else "-"
-  sync_str = f"{max(sync_s):.2f}s" if sync_s else "-"
-  print(f"[e2e PASS] {label} ({t_dtype}->{s_dtype}) kl_v1={max(abs(x) for x in v1):.5f} kl_v2={max(v2):.5f}{ev_s} warm={warm_str} sync={sync_str}")
+  warm_med = statistics.median(warm_s) if warm_s else None
+  sync_max = max(sync_s) if sync_s else None
+  measured: dict[str, float] = {
+    "kl_v1_max": max(abs(x) for x in v1),
+    "kl_v2_max": max(v2),
+    "max_abs_diff": max(mad),
+  }
+  if eval_every > 0:
+    measured.update({"eval_corr_start": c0, "eval_corr_end": c1, "eval_fmt_start": f0, "eval_fmt_end": f1})
+  if warm_med is not None:
+    measured["warm_step_s"] = warm_med
+  if sync_max is not None:
+    measured["warm_sync_s"] = sync_max
+  base_str = check_baseline(f"{mode}/{model_name()}/{accel()}/{t_dtype}->{s_dtype}", measured)
+
+  warm_str = f"{warm_med:.1f}s" if warm_med is not None else "-"
+  sync_str = f"{sync_max:.2f}s" if sync_max is not None else "-"
+  print(
+    f"[e2e PASS] {label} ({t_dtype}->{s_dtype}) "
+    f"kl_v1={max(abs(x) for x in v1):.5f} kl_v2={max(v2):.5f}{ev_s} warm={warm_str} sync={sync_str}{base_str}"
+  )
 
 
 @pytest.mark.lora

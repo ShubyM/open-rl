@@ -1,0 +1,15 @@
+{
+  "lora/Qwen/Qwen2.5-0.5B-Instruct/tpu/bfloat16->bfloat16": {
+    "hardware": "tpu-v6e-1x1",
+    "commit": "30b5955b",
+    "kl_v1_max": 0.00099,
+    "kl_v2_max": 0.00083,
+    "max_abs_diff": 0.861,
+    "eval_corr_start": 0.266,
+    "eval_corr_end": 0.359,
+    "eval_fmt_start": 0.453,
+    "eval_fmt_end": 0.859,
+    "warm_step_s": 12.2,
+    "warm_sync_s": 1.03
+  }
+}
