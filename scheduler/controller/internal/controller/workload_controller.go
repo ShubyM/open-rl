@@ -90,7 +90,7 @@ func (r *WorkloadReconciler) fleetReader() client.Reader {
 	return r.Client
 }
 
-// +kubebuilder:rbac:groups=openrl.io,resources=workloads,verbs=get;list;watch;update
+// +kubebuilder:rbac:groups=openrl.io,resources=workloads,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=openrl.io,resources=workloads/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=openrl.io,resources=claimledgers,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaims,verbs=get;list;watch;create;delete
@@ -122,8 +122,11 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// The finalizer is the seat guarantee: teardown releases the ledger seat
 	// only after the pod is verifiably gone, so the CR must outlive its pod
 	// or the seat frees while the process still holds the device.
-	if controllerutil.AddFinalizer(&worker, workerFinalizer) {
-		if err := r.Update(ctx, &worker); err != nil {
+	// Patch only metadata.finalizers (not a full Update): Go's resource.Quantity
+	// canonicalizes values like "24576Mi" to "24Gi" on round-trip, which would
+	// trip the CRD's CEL immutability rule on spec.accelerator.
+	if before := worker.DeepCopy(); controllerutil.AddFinalizer(&worker, workerFinalizer) {
+		if err := r.Patch(ctx, &worker, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -153,7 +156,11 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		fleet, err := r.readFleet(ctx)
 		if err != nil {
 			if tpu && r.GPUResource != "" && apierrors.IsForbidden(err) {
-				return ctrl.Result{RequeueAfter: r.RetryInterval}, r.markPending(ctx, &worker, "TPU placement requires permission to list nodes and pods across namespaces")
+				reason := "TPU placement requires permission to list nodes and pods across namespaces"
+				if r.expired(&worker) {
+					return ctrl.Result{}, r.fail(ctx, &worker, "Unsatisfiable", reason)
+				}
+				return ctrl.Result{RequeueAfter: r.RetryInterval}, r.markPending(ctx, &worker, reason)
 			}
 			return ctrl.Result{}, fmt.Errorf("cannot read the fleet: %w", err)
 		}
@@ -757,8 +764,9 @@ func (r *WorkloadReconciler) teardown(ctx context.Context, worker *openrlv1alpha
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
+	before := worker.DeepCopy()
 	controllerutil.RemoveFinalizer(worker, workerFinalizer)
-	return ctrl.Result{}, r.Update(ctx, worker)
+	return ctrl.Result{}, r.Patch(ctx, worker, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
 // joinExistingClaim books a seat on the claim SelectClaim proposes, re-reads

@@ -33,6 +33,11 @@ authenticate team membership or accept a queue name from client metadata.
    for a pool where Kubernetes cannot bind the pod. Order flavors from
    smallest to largest to prefer a tight fit when quota is available.
    Only clear this setting if every GPU can satisfy every supported request.
+   Standard GKE device-plugin pools do not publish `nvidia.com/gpu.memory` by
+   default (unlike clusters running NVIDIA GPU Feature Discovery), so add that
+   label to both each `ResourceFlavor` and its nodes, or clear this setting on
+   a homogeneous pool. Plugin mode intentionally skips reading live GPU nodes
+   and static accelerator-name tables so queued jobs work with scale-from-zero.
    Outside this overlay, set the label explicitly to enable the check.
 6. Render with `kubectl kustomize k8s/deploy/kueue` and deploy with
    `kubectl apply --server-side -k k8s/deploy/kueue`. The overlay includes
@@ -43,8 +48,10 @@ authenticate team membership or accept a queue name from client metadata.
 ## Quota examples
 
 A `LocalQueue` forwards jobs into a `ClusterQueue` backed by a `ResourceFlavor`
-for your existing GPU node pool. If your `ClusterQueue` also covers host `cpu`
-and `memory`, include headroom for OpenRL's estimated host requests alongside
+for your existing GPU node pool. Kueue rejects a pod with `NoMatchingFlavor` if
+any requested resource is absent from `coveredResources` (unless excluded in
+Kueue's config). OpenRL worker pods always request host `memory`, and a
+`LimitRange` can add `cpu`, so include `cpu` and `memory` headroom alongside
 `nvidia.com/gpu`.
 
 ### Shared Cohort borrowing (zero dedicated GPUs for OpenRL)
@@ -81,15 +88,23 @@ spec:
   preemption:
     reclaimWithinCohort: Never
   resourceGroups:
-    - coveredResources: ["nvidia.com/gpu"]
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
       flavors:
         - name: gpu-small
           resources:
+            - name: "cpu"
+              nominalQuota: "0"
+            - name: "memory"
+              nominalQuota: "0Gi"
             - name: "nvidia.com/gpu"
               nominalQuota: "0"
               borrowingLimit: "4"
         - name: gpu-large
           resources:
+            - name: "cpu"
+              nominalQuota: "0"
+            - name: "memory"
+              nominalQuota: "0Gi"
             - name: "nvidia.com/gpu"
               nominalQuota: "0"
               borrowingLimit: "4"

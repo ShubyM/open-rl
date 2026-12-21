@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -12,14 +13,25 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	openrlv1alpha1 "github.com/openrl-dev/openrl/scheduler/controller/api/v1alpha1"
 )
 
+type noWorkloadUpdateClient struct{ client.Client }
+
+func (c noWorkloadUpdateClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if _, ok := obj.(*openrlv1alpha1.Workload); ok {
+		return fmt.Errorf("unexpected full Workload Update (must Patch finalizers only)")
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
 func pluginReconciler(t *testing.T, objects ...client.Object) *WorkloadReconciler {
 	t.Helper()
 	r := newReconciler(t, objects...)
+	r.Client = noWorkloadUpdateClient{r.Client}
 	r.GPUResource = "nvidia.com/gpu"
 	r.RequiredQueue = "openrl-lq"
 	return r
@@ -275,16 +287,39 @@ func TestPluginStandaloneSampler(t *testing.T) {
 	sampler := worker("eval", "job", openrlv1alpha1.RoleSampler, "10Gi")
 	sampler.Spec.Exclusive = true
 	sampler.Spec.QueueName = "openrl-lq"
-	sampler.Spec.Template.Labels = map[string]string{kueueQueueLabel: "team-b", kueuePodGroupLabel: "old-group"}
-	sampler.Spec.Template.Annotations = map[string]string{kueuePodGroupLabel: "stale", kueuePodGroupTotalCountAnno: "2"}
+	sampler.Spec.Template.Labels = map[string]string{
+		kueueQueueLabel:                         "team-b",
+		kueuePodGroupLabel:                      "old-group",
+		"kueue.x-k8s.io/priority-class":         "high",
+		"kueue.x-k8s.io/prebuilt-workload-name": "stolen",
+		"kueue.x-k8s.io/managed":                "false",
+		"team/owner":                            "ml",
+	}
+	sampler.Spec.Template.Annotations = map[string]string{
+		kueuePodGroupLabel:                         "stale",
+		kueuePodGroupTotalCountAnno:                "2",
+		"kueue.x-k8s.io/pod-suspending-parent":     "job",
+		"kueue.x-k8s.io/podset-preferred-topology": "rack",
+		"example.com/note":                         "keep",
+	}
 	sampler.Spec.Template.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
 	r := pluginReconciler(t, sampler)
 	r.GPUResource = "example.com/gpu"
 	settle(t, r, sampler.Name)
 	pod := getPod(t, r, "orw-eval")
-	if pod == nil || pod.Labels[kueueQueueLabel] != "openrl-lq" || pod.Labels[kueuePodGroupLabel] != "" ||
-		pod.Annotations[kueuePodGroupLabel] != "" || pod.Annotations[kueuePodGroupTotalCountAnno] != "" || len(pod.Spec.SchedulingGates) != 1 {
+	if pod == nil || pod.Labels[kueueQueueLabel] != "openrl-lq" || pod.Labels["team/owner"] != "ml" ||
+		pod.Annotations["example.com/note"] != "keep" || len(pod.Spec.SchedulingGates) != 1 {
 		t.Fatal("standalone sampler must use its own queue and a single admission gate")
+	}
+	for _, k := range []string{kueuePodGroupLabel, "kueue.x-k8s.io/priority-class", "kueue.x-k8s.io/prebuilt-workload-name", "kueue.x-k8s.io/managed"} {
+		if _, ok := pod.Labels[k]; ok {
+			t.Fatalf("template label %s was not stripped", k)
+		}
+	}
+	for _, k := range []string{kueuePodGroupLabel, kueuePodGroupTotalCountAnno, "kueue.x-k8s.io/pod-suspending-parent", "kueue.x-k8s.io/podset-preferred-topology"} {
+		if _, ok := pod.Annotations[k]; ok {
+			t.Fatalf("template annotation %s was not stripped", k)
+		}
 	}
 	req := pod.Spec.Containers[0].Resources.Requests[r.GPUResource]
 	if req.Value() != 1 {
@@ -409,5 +444,38 @@ func TestDevicePluginPreemptedStandaloneSamplerRespawns(t *testing.T) {
 	}
 	if st := getWorker(t, r, sampler.Name).Status; st.NodeName != "" || st.DeviceCount != 0 || st.MemoryPerDevice != "" || st.ReleasedAt == nil {
 		t.Fatalf("gated replacement still holds the previous GPU: %+v", st)
+	}
+}
+
+type forbiddenPodListReader struct{ client.Reader }
+
+func (f forbiddenPodListReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.PodList); ok {
+		return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", nil)
+	}
+	return f.Reader.List(ctx, list, opts...)
+}
+
+func TestPluginTPUForbiddenExpires(t *testing.T) {
+	w := tpuWorker("trainer", "job")
+	w.Spec.Exclusive = true
+	w.Spec.QueueName = "openrl-lq"
+	nodes := tpuNode("tpu", "tpu-v6e-slice")
+	nodes[0].(*corev1.Node).Labels[NodeLabelKueue] = "true"
+	r := pluginReconciler(t, append(nodes, w)...)
+	r.PlacementTimeout = time.Minute
+	r.reader = forbiddenPodListReader{r.Client}
+	runReconcile(t, r, w.Name)
+	if st := getWorker(t, r, w.Name).Status; st.Phase != openrlv1alpha1.PhasePending {
+		t.Fatalf("expected Pending before timeout, got %+v", st)
+	}
+	cur := getWorker(t, r, w.Name)
+	cur.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	if err := r.Status().Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, w.Name)
+	if st := getWorker(t, r, w.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "permission") {
+		t.Fatalf("expected Failed after timeout, got %+v", st)
 	}
 }

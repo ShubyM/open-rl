@@ -55,9 +55,10 @@ metadata:
 rules:
 - apiGroups: ["openrl.io"]
   resources: ["workloads"]
-  # update is for the finalizer only: a deleted worker holds its seat until
-  # its pod is verifiably gone. The spec itself is CEL-immutable.
-  verbs: ["get", "list", "watch", "update"]
+  # patch is for the finalizer only (update kept for rolling upgrades): a
+  # deleted worker holds its seat until its pod is verifiably gone. The spec
+  # itself is CEL-immutable.
+  verbs: ["get", "list", "watch", "update", "patch"]
 # The scheduler never edits a request, only reports on it.
 - apiGroups: ["openrl.io"]
   resources: ["workloads/status"]

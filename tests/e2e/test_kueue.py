@@ -140,7 +140,12 @@ def test_plugin_memory_admission() -> None:
         "exclusive": True,
         "queueName": queue,
         "accelerator": {"memory": f"{requested}Mi"},
-        "template": {"spec": {"schedulingGates": [gate], "containers": [{"name": "worker", "image": "registry.k8s.io/pause:3.10"}]}},
+        "template": {
+          "spec": {
+            "schedulingGates": [gate],
+            "containers": [{"name": "worker", "image": "registry.k8s.io/pause:3.10", "resources": {"requests": {"memory": "128Mi"}}}],
+          }
+        },
       },
     }
     name = kctl("create", "-n", NS, "-f", "-", "-o", "jsonpath={.metadata.name}", stdin=json.dumps(manifest)).strip()
@@ -148,7 +153,7 @@ def test_plugin_memory_admission() -> None:
       spec = wait_for(f"Kueue admission of {name} requesting {requested}Mi", lambda name=name: admitted(name))
       assert gate in spec["schedulingGates"]
       assert spec["containers"][0]["resources"]["requests"][GPU_RESOURCE] == "1"
-      assert spec["nodeSelector"][label] == str(expected)
+      assert spec.get("nodeSelector", {}).get(label) == str(expected), f"expected {label}={expected}, got {spec.get('nodeSelector')}"
     finally:
       kctl("delete", "workloads.openrl.io", name, "-n", NS, "--ignore-not-found", "--timeout=60s")
 

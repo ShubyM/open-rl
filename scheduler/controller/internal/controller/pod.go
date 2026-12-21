@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -42,6 +43,7 @@ const podClaimName = "gpu"
 // admission. retriable-in-group="false" tells Kueue to release the PodGroup
 // finalizer and finish the Workload automatically once pods terminate.
 const (
+	kueueKeyPrefix              = "kueue.x-k8s.io/"
 	kueueQueueLabel             = "kueue.x-k8s.io/queue-name"
 	kueuePodGroupLabel          = "kueue.x-k8s.io/pod-group-name"
 	kueuePodGroupTotalCountAnno = "kueue.x-k8s.io/pod-group-total-count"
@@ -393,14 +395,12 @@ func attachWorkerContainerClaim(pod *corev1.Pod, worker *openrlv1alpha1.Workload
 	workerContainer(pod, worker).Resources.Claims = []corev1.ResourceClaim{{Name: podClaimName}}
 }
 
-// Kueue reads the group annotation before the label. Both must come from
-// the Workload, even when a pod template was copied from an earlier job.
+// Strip every Kueue key from the template so queue, gang, priority, and
+// prebuilt-workload controls come only from the Workload spec.
 func (r *WorkloadReconciler) attachKueueMetadata(pod *corev1.Pod, worker *openrlv1alpha1.Workload) {
-	delete(pod.Labels, kueueQueueLabel)
-	delete(pod.Labels, kueuePodGroupLabel)
-	delete(pod.Annotations, kueuePodGroupLabel)
-	delete(pod.Annotations, kueuePodGroupTotalCountAnno)
-	delete(pod.Annotations, kueuePodGroupRetriableAnno)
+	isKueueKey := func(k, _ string) bool { return strings.HasPrefix(k, kueueKeyPrefix) }
+	maps.DeleteFunc(pod.Labels, isKueueKey)
+	maps.DeleteFunc(pod.Annotations, isKueueKey)
 	if worker.Spec.QueueName == "" {
 		return
 	}

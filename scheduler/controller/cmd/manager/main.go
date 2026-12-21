@@ -85,7 +85,9 @@ func main() {
 
 	if gpuResource != "" {
 		domain, _, qualified := strings.Cut(gpuResource, "/")
-		if !qualified || strings.HasPrefix(gpuResource, "requests.") || strings.HasSuffix(domain, "kubernetes.io") ||
+		reserved := domain == "kubernetes.io" || strings.HasSuffix(domain, ".kubernetes.io") ||
+			domain == "k8s.io" || strings.HasSuffix(domain, ".k8s.io")
+		if !qualified || strings.HasPrefix(gpuResource, "requests.") || reserved ||
 			len(validation.IsQualifiedName(gpuResource)) != 0 ||
 			(gpuMemoryLabel != "" && len(validation.IsQualifiedName(gpuMemoryLabel)) != 0) {
 			setupLog.Error(fmt.Errorf("invalid GPU resource %q or memory label %q", gpuResource, gpuMemoryLabel), "check device plugin configuration")

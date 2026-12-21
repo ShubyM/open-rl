@@ -192,7 +192,7 @@ func (r *WorkloadReconciler) deleteClaim(ctx context.Context, claimName string) 
 // invent one, and the release re-reads consistently.
 func (r *WorkloadReconciler) seatedClaims(ctx context.Context, workloadName string) ([]string, error) {
 	var ledgers openrlv1alpha1.ClaimLedgerList
-	if err := r.List(ctx, &ledgers, client.InNamespace(r.Namespace), client.MatchingLabels{LabelManaged: "true"}); err != nil {
+	if err := r.fleetReader().List(ctx, &ledgers, client.InNamespace(r.Namespace), client.MatchingLabels{LabelManaged: "true"}); err != nil {
 		return nil, fmt.Errorf("list claim ledgers: %w", err)
 	}
 	var claims []string
