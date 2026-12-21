@@ -98,8 +98,11 @@ async def kubernetes() -> Cluster:
         errors.append(f"{name} read failed: {exc}")
       return None
 
+  plugin = bool(os.getenv("OPEN_RL_GPU_RESOURCE", "").strip())
+  queued_plugin = plugin and bool(os.getenv("OPEN_RL_KUEUE_QUEUE", "").strip())
+
   async def resource_slices() -> list[dict] | None:
-    if os.getenv("OPEN_RL_GPU_RESOURCE", "").strip():
+    if plugin:
       return []
     return await items("resourceslices", custom.list_cluster_custom_object, "resource.k8s.io", "v1", "resourceslices")
 
@@ -119,7 +122,9 @@ async def kubernetes() -> Cluster:
     row = {"name": node["metadata"]["name"], "ready": any(c["type"] == "Ready" and c["status"] == "True" for c in status.get("conditions") or [])}
     row.update(accelerator=labels.get("cloud.google.com/gke-accelerator") or labels.get("nvidia.com/gpu.product"))
     row.update(gpu_capacity=gpu_capacity(node, slices or []), gpus=gpus(node, slices or []))
-    result["nodes"].append(row | {"openrl_enabled": labels.get("openrl.io/enabled") == "true"})
+    # A queued GPU's eligibility is decided by Kueue's ResourceFlavor.
+    enabled = None if queued_plugin and row["gpu_capacity"] else labels.get("openrl.io/enabled") == "true"
+    result["nodes"].append(row | {"openrl_enabled": enabled})
   for item in workloads or []:
     spec, status = item["spec"], item.get("status") or {}
     deleting = bool(item["metadata"].get("deletionTimestamp"))

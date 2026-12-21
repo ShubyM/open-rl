@@ -43,18 +43,17 @@ def metadata_for(model_id: str) -> TrainingModelMetadata | None:
   return decode_model_metadata(get_state_store().get_value_sync(f"open_rl:model_meta:{model_id}"))
 
 
+def plugin_requires_exclusive(fine_tuning_type: str) -> bool:
+  """FFT needs a dedicated GPU under a device plugin. LoRA jobs can still share a runtime."""
+  return fine_tuning_type == "full" and bool(os.getenv("OPEN_RL_GPU_RESOURCE", "").strip())
+
+
 def default_metadata(model_id: str) -> TrainingModelMetadata:
   """A model with no metadata is a sampling session opened on a bare base-model
   name. It is FFT when this deployment enables FFT and LoRA otherwise, because
   an FFT sampler in a LoRA deployment would serve base weights and ignore every
-  adapter. In device-plugin mode whole GPUs cannot time-slice, so FFT defaults
-  to exclusive."""
-  fft = os.getenv("OPEN_RL_ENABLE_FFT", "").lower() == "true"
-  return TrainingModelMetadata(
-    base_model=model_id,
-    fine_tuning_type="full" if fft else "lora",
-    exclusive=fft and bool(os.getenv("OPEN_RL_GPU_RESOURCE", "").strip()),
-  )
+  adapter."""
+  return TrainingModelMetadata(base_model=model_id, fine_tuning_type="full" if os.getenv("OPEN_RL_ENABLE_FFT", "").lower() == "true" else "lora")
 
 
 def runtime_of(model_id: str) -> tuple[TrainingModelMetadata, str, bool]:
@@ -65,6 +64,11 @@ def runtime_of(model_id: str) -> tuple[TrainingModelMetadata, str, bool]:
   base model, prefixed with the backend or an image hash off PyTorch.
   """
   meta = metadata_for(model_id) or default_metadata(model_id)
+  # A sampler can reopen weights trained under DRA. Apply the current deployment's
+  # policy to this launch without rewriting the saved training configuration.
+  if plugin_requires_exclusive(meta.fine_tuning_type):
+    meta.exclusive = True
+    meta.full_config.cpu_offload = False
   is_lora = meta.fine_tuning_type == "lora"
   return meta, meta.runtime(model_id), is_lora
 

@@ -1,8 +1,8 @@
-"""Opt-in E2E test for multi-team Kueue Cohort borrowing, gang gating, preemption, and resume.
+"""Opt-in E2E tests for Kueue GPU flavor selection and multi-team Cohort borrowing.
 
-Expects a cluster configured per docs/setup/kueue.md (with `<prefix>team-a`, `<prefix>team-b`,
+The Cohort test expects a cluster configured per docs/setup/kueue.md (with `<prefix>team-a`, `<prefix>team-b`,
 and `<prefix>openrl-cq` in the same Cohort, and `OPEN_RL_KUEUE_QUEUE=<prefix>openrl-lq`).
-Skips automatically if Kueue or the configured ClusterQueues are absent.
+The plugin test requires KUEUE_MEMORY_TEST_QUEUE to name an idle, mixed-GPU LocalQueue.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ CTX = os.getenv("KUEUE_CONTEXT", "")
 NS = os.getenv("KUEUE_NAMESPACE", "openrl-system")
 PREFIX = os.getenv("KUEUE_PREFIX", "")
 GPU_MODE = os.getenv("KUEUE_GPU_MODE", "dra")
+GPU_RESOURCE = os.getenv("OPEN_RL_GPU_RESOURCE", "nvidia.com/gpu")
 RL_META = {"openrl.exclusive": True, "openrl.recipe": "rl"}
 
 
@@ -44,19 +45,21 @@ def cq_usage(name: str) -> dict[str, int]:
   total = borrowed = 0
   for fl in st.get("flavorsReservation", []):
     for r in fl.get("resources", []):
-      if r.get("name") == "nvidia.com/gpu":
-        total, borrowed = int(r.get("total", "0")), int(r.get("borrowed", "0"))
+      if r.get("name") == GPU_RESOURCE:
+        total += int(r.get("total", "0"))
+        borrowed += int(r.get("borrowed", "0"))
   return {"pending": st.get("pendingWorkloads", 0), "gpu_total": total, "gpu_borrowed": borrowed}
 
 
 def cq_nominal_gpus(name: str) -> int:
   spec = kctl_json("get", "clusterqueue", name).get("spec", {})
-  for rg in spec.get("resourceGroups", []):
-    for fl in rg.get("flavors", []):
-      for r in fl.get("resources", []):
-        if r.get("name") == "nvidia.com/gpu":
-          return int(r.get("nominalQuota", "0"))
-  return 0
+  return sum(
+    int(r["nominalQuota"])
+    for group in spec.get("resourceGroups", [])
+    for flavor in group["flavors"]
+    for r in flavor["resources"]
+    if r["name"] == GPU_RESOURCE
+  )
 
 
 def wait_for(desc: str, pred, timeout: float = 180.0) -> Any:
@@ -70,7 +73,7 @@ def wait_for(desc: str, pred, timeout: float = 180.0) -> Any:
 
 def submit_team_job(ns: str, name: str, gpus: int) -> None:
   if GPU_MODE == "device-plugin":
-    pod_extra, container_gpu = "", 'limits: { nvidia.com/gpu: "1" }'
+    pod_extra, container_gpu = "", f'limits: {{ {GPU_RESOURCE}: "1" }}'
   else:
     pod_extra = (
       "      tolerations:\n"
@@ -98,6 +101,56 @@ def make_datum(tok: Any) -> Any:
   ids = prompt + answer
   weights = [0.0] * len(prompt) + [1.0] * len(answer)
   return types.Datum(model_input=types.ModelInput.from_ints(ids[:-1]), loss_fn_inputs=cast(Any, {"target_tokens": ids[1:], "weights": weights[1:]}))
+
+
+def test_plugin_memory_admission() -> None:
+  """Kueue should admit an exact fit on the first flavor and skip it for a larger worker."""
+  if not (queue := os.getenv("KUEUE_MEMORY_TEST_QUEUE")):
+    pytest.skip("Set KUEUE_MEMORY_TEST_QUEUE to a LocalQueue with two idle GPU flavors")
+  label = os.getenv("OPEN_RL_GPU_MEMORY_LABEL", "nvidia.com/gpu.memory")
+  cq = kctl_json("get", "localqueue", queue, "-n", NS)["spec"]["clusterQueue"]
+  groups = kctl_json("get", "clusterqueue", cq)["spec"]["resourceGroups"]
+  flavors = next(g["flavors"] for g in groups if GPU_RESOURCE in g["coveredResources"])
+  sizes = []
+  for flavor in flavors:
+    value = kctl_json("get", "resourceflavor", flavor["name"])["spec"].get("nodeLabels", {}).get(label, "")
+    assert value.isdecimal() and int(value) > 0, f"{flavor['name']} needs a positive MiB label {label}"
+    sizes.append(int(value))
+  assert sizes == sorted(sizes), "Order GPU flavors by increasing memory"
+  assert len(set(sizes)) >= 2, "The test requires two different GPU sizes"
+  small, large = sorted(set(sizes))[:2]
+
+  def admitted(worker: str) -> dict | None:
+    pods = kctl_json("get", "pods", "-n", NS, "-l", f"openrl.io/worker={worker}")["items"]
+    for pod in pods:
+      if all(g["name"] != "kueue.x-k8s.io/admission" for g in pod["spec"].get("schedulingGates", [])):
+        return pod["spec"]
+    return None
+
+  # Keep our own gate after Kueue admits the pod so the probe never binds a real GPU.
+  gate = {"name": "openrl.io/admission-test"}
+  for requested, expected in ((small, small), (small + 1, large)):
+    manifest = {
+      "apiVersion": "openrl.io/v1alpha1",
+      "kind": "Workload",
+      "metadata": {"generateName": "memory-probe-"},
+      "spec": {
+        "modelID": "memory-probe",
+        "role": "trainer",
+        "exclusive": True,
+        "queueName": queue,
+        "accelerator": {"memory": f"{requested}Mi"},
+        "template": {"spec": {"schedulingGates": [gate], "containers": [{"name": "worker", "image": "registry.k8s.io/pause:3.10"}]}},
+      },
+    }
+    name = kctl("create", "-n", NS, "-f", "-", "-o", "jsonpath={.metadata.name}", stdin=json.dumps(manifest)).strip()
+    try:
+      spec = wait_for(f"Kueue admission of {name} requesting {requested}Mi", lambda name=name: admitted(name))
+      assert gate in spec["schedulingGates"]
+      assert spec["containers"][0]["resources"]["requests"][GPU_RESOURCE] == "1"
+      assert spec["nodeSelector"][label] == str(expected)
+    finally:
+      kctl("delete", "workloads.openrl.io", name, "-n", NS, "--ignore-not-found", "--timeout=60s")
 
 
 def test_kueue_cohort_borrow_preempt_and_resume() -> None:

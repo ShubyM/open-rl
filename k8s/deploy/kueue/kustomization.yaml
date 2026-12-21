@@ -13,6 +13,8 @@ configMapGenerator:
     literals:
       - OPEN_RL_KUEUE_QUEUE=openrl-lq
       - OPEN_RL_GPU_RESOURCE=nvidia.com/gpu
+      # Publish this MiB label on every GPU ResourceFlavor and matching node.
+      - OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory
 
 patches:
   # Never manage or delete a pre-existing namespace from this overlay.
@@ -51,8 +53,8 @@ patches:
                 envFrom:
                   - configMapRef:
                       name: open-rl-admission
-  # The plugin scheduler reads nodes for TPU discovery and dashboard capacity.
-  # It needs no cluster-wide access to pods or ResourceSlices.
+  # GPU-only installations need no cross-namespace pod or ResourceSlice access.
+  # For TPU host memory accounting, see the optional list permission in README.md.
   - target:
       kind: ClusterRole
       name: open-rl-fleet-reader

@@ -52,13 +52,14 @@ class KubernetesTest(unittest.TestCase):
     core.list_namespaced_pod.return_value.data = custom.list_namespaced_custom_object.return_value.data = '{"items":[]}'
     core.list_node.return_value.data = '{"items":[{"metadata":{"name":"n1"},"status":{"capacity":{"example.com/gpu":"4"}}}]}'
     with (
-      mock.patch.dict(os.environ, {"OPEN_RL_GPU_RESOURCE": "example.com/gpu"}),
+      mock.patch.dict(os.environ, {"OPEN_RL_GPU_RESOURCE": "example.com/gpu", "OPEN_RL_KUEUE_QUEUE": "training"}),
       mock.patch("server.observability.kubernetes.kubernetes_api", return_value=(core, custom)),
     ):
       cluster = asyncio.run(kubernetes())
     custom.list_cluster_custom_object.assert_not_called()
     self.assertEqual(cluster["errors"], [])
     self.assertEqual(cluster["nodes"][0]["gpu_capacity"], 4)
+    self.assertIsNone(cluster["nodes"][0]["openrl_enabled"])
 
   def test_a_cluster_without_a_client_is_reported_as_unavailable(self):
     with mock.patch("server.observability.kubernetes.kubernetes_api", side_effect=RuntimeError("no kubeconfig")):

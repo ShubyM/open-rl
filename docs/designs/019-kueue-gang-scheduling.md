@@ -4,7 +4,11 @@ A dedicated RL trainer and its samplers can partially start and deadlock under G
 
 ## GPU device plugins
 
-The [Kueue overlay](../../k8s/deploy/kueue/README.md) configures one LocalQueue per OpenRL installation. With `OPEN_RL_GPU_RESOURCE` set, the scheduler places equal integer requests and limits on the worker container and delegates node selection to Kueue's `ResourceFlavor`, requiring no extra OpenRL node labels. If the cluster publishes per-GPU memory labels (for example via NVIDIA GPU Feature Discovery), setting `OPEN_RL_GPU_MEMORY_LABEL` enforces the estimator's memory floor through required node affinity. GPU requests enter Kueue even at zero nodes. This path uses no DRA objects or ledger seats. Set `OPEN_RL_KUEUE_QUEUE` on both the API server and scheduler to enforce queue routing.
+The [Kueue overlay](../../k8s/deploy/kueue/README.md) sets the same `OPEN_RL_KUEUE_QUEUE` and `OPEN_RL_GPU_RESOURCE` on the API server and scheduler. The scheduler requests whole GPUs on the worker container with equal requests and limits. It can submit pods with zero live GPU nodes. Kueue chooses the pool, and Kubernetes binds the pod. Queued GPU workers need no OpenRL node labels, DRA objects or ledger seats.
+
+The overlay enables `OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory`. Publish that key in MiB on every GPU flavor and its nodes so required affinity filters the flavors **before** quota reservation and the nodes at binding. A worker requesting 34 GiB skips a 24 GiB flavor even if the smaller pool has idle quota.
+
+Full fine-tuning uses dedicated devices, including when evaluating a checkpoint saved under shared DRA placement. An evaluation sampler queues alone after training ends. LoRA adapters can still share a process, with one quota request per worker pod.
 
 ## Default DRA backend
 

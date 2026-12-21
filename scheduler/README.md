@@ -2,8 +2,10 @@
 
 For a Kueue-managed cluster with a GPU device plugin, see the
 [Kueue deployment guide](../k8s/deploy/kueue/README.md). Set
-`OPEN_RL_GPU_RESOURCE=nvidia.com/gpu` to request dedicated devices
-directly. The default DRA backend below supports time slicing.
+`OPEN_RL_GPU_RESOURCE=nvidia.com/gpu` to request dedicated devices.
+The overlay uses `OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory` to
+match the estimated MiB per device against both GPU flavors and nodes.
+The default DRA backend below supports time slicing.
 
 A workload says how much accelerator memory it needs and brings its own pod
 template. The scheduler decides which GPU it lands on and who it takes turns

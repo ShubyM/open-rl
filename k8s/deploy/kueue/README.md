@@ -24,13 +24,17 @@ authenticate team membership or accept a queue name from client metadata.
    deployments so config changes roll both pods.
 4. Set `OPEN_RL_GPU_RESOURCE` to the extended resource advertised by the GPU
    device plugin and covered by the `ClusterQueue` (typically `nvidia.com/gpu`).
-   Queued device-plugin pods omit `openrl.io/*` node affinity so Kueue's
-   `ResourceFlavor` selects the GPU pool directly with no extra node labels.
-   If your cluster publishes numeric per-GPU memory labels (for example
-   `nvidia.com/gpu.memory` via NVIDIA GPU Feature Discovery), you may optionally
-   set `OPEN_RL_GPU_MEMORY_LABEL` on the scheduler to enforce the estimator's
-   memory floor via node affinity.
-5. Render with `kubectl kustomize k8s/deploy/kueue` and deploy with
+   Queued GPU pods need no `openrl.io/*` node labels.
+5. Publish `OPEN_RL_GPU_MEMORY_LABEL` (default in this overlay is
+   `nvidia.com/gpu.memory`) on **every GPU ResourceFlavor and its nodes**.
+   Use the same integer MiB value for both, based on the smallest GPU on the
+   node. The scheduler requires at least the estimated memory on each device.
+   Kueue can ignore an affinity key missing from a flavor and reserve quota
+   for a pool where Kubernetes cannot bind the pod. Order flavors from
+   smallest to largest to prefer a tight fit when quota is available.
+   Only clear this setting if every GPU can satisfy every supported request.
+   Outside this overlay, set the label explicitly to enable the check.
+6. Render with `kubectl kustomize k8s/deploy/kueue` and deploy with
    `kubectl apply --server-side -k k8s/deploy/kueue`. The overlay includes
    shared OpenRL CRDs, a read-only node `ClusterRole`, and a per-namespace
    `ClusterRoleBinding`. Keep the shared CRDs and `ClusterRole` when removing
@@ -46,20 +50,26 @@ and `memory`, include headroom for OpenRL's estimated host requests alongside
 ### Shared Cohort borrowing (zero dedicated GPUs for OpenRL)
 
 OpenRL runs in `openrl-system` with `nominalQuota: "0"` and borrows idle GPUs
-from teams in the same `Cohort`, yielding immediately when a team reclaims its
-nominal quota. Add `borrowingLimit` if you want an upper cap on how many GPUs
-OpenRL can borrow at once.
+from teams in the same `Cohort`. Configure reclamation and priority on the
+lending queues if teams need to preempt borrowers. Borrowing limits apply per
+flavor. Replace the example MiB values with the actual node label values.
 
 ```yaml
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
-metadata: {name: h200-pool}
+metadata: {name: gpu-small}
 spec:
-  nodeLabels: {cloud.google.com/gke-accelerator: nvidia-h200-141gb}
+  nodeLabels: {nvidia.com/gpu.memory: "24576"}
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata: {name: gpu-large}
+spec:
+  nodeLabels: {nvidia.com/gpu.memory: "81920"}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: Cohort
-metadata: {name: h200-cohort}
+metadata: {name: gpu-cohort}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
@@ -67,17 +77,22 @@ metadata: {name: openrl-cq}
 spec:
   namespaceSelector:
     matchLabels: {kubernetes.io/metadata.name: openrl-system}
-  cohortName: h200-cohort
+  cohortName: gpu-cohort
   preemption:
     reclaimWithinCohort: Never
   resourceGroups:
     - coveredResources: ["nvidia.com/gpu"]
       flavors:
-        - name: h200-pool
+        - name: gpu-small
           resources:
             - name: "nvidia.com/gpu"
               nominalQuota: "0"
-              borrowingLimit: "8"
+              borrowingLimit: "4"
+        - name: gpu-large
+          resources:
+            - name: "nvidia.com/gpu"
+              nominalQuota: "0"
+              borrowingLimit: "4"
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
@@ -91,6 +106,20 @@ To deploy one OpenRL stack inside an existing team namespace (`team-a`), point
 `namespace` and `OPEN_RL_KUEUE_QUEUE` in `kustomization.yaml` at that team's
 existing `LocalQueue` (for example `training`), whose `ClusterQueue` enforces
 the team's GPU budget.
+
+### Mixed GPU and TPU installations
+
+TPUs need live nodes with `openrl.io/enabled=true` and `openrl.io/kueue=true`.
+Add `google.com/tpu` to a separate quota group. Before choosing a whole TPU
+node, the scheduler counts host memory reserved by pods in every namespace.
+For mixed installations only, grant the shared control-plane service account
+cluster-wide pod listing. Substitute the installation namespace below.
+
+```sh
+kubectl create clusterrole openrl-tpu-pod-reader --resource=pods --verb=list
+kubectl create clusterrolebinding openrl-tpu-pod-reader-openrl-system \
+  --clusterrole=openrl-tpu-pod-reader --serviceaccount=openrl-system:open-rl-sa
+```
 
 ## Check admission
 
@@ -113,11 +142,21 @@ selector, and managed label. OpenRL creates queued plugin pods with the
 `kueue.x-k8s.io/admission` gate even when the webhook skips them so jobs fail
 closed rather than bypassing quota.
 
+To check memory selection, use a test queue with idle quota on two GPU sizes.
+The probe requests the smaller size and then one MiB more. It checks the
+admitted node selector, holds a separate scheduling gate to prevent binding,
+and deletes each test Workload. It briefly reserves queue quota.
+
+```sh
+KUEUE_MEMORY_TEST_QUEUE=openrl-lq KUEUE_NAMESPACE=openrl-system \
+  uv --project examples run --extra test pytest -o addopts= -c pyproject.toml \
+  tests/e2e/test_kueue.py::test_plugin_memory_admission
+```
+
 * Full fine-tuning defaults to dedicated GPUs in plugin mode. Explicit
   `openrl.exclusive=false` is rejected. GPU time slicing requires DRA.
 * Shared LoRA runtimes use one quota request per worker pod and can serve many
   adapters. Use `openrl.exclusive=true` for gang admission on RL jobs.
-* TPU workers still select a whole eligible node. For mixed groups, include
-  `google.com/tpu` and the TPU flavor in quota policy.
 * Device plugins expose counts only, so Workload status reports node, count,
-  and requested memory per device without DRA device UUIDs.
+  and requested memory per device. The dashboard counts placed GPUs even
+  when it cannot attribute per-device DCGM metrics to a worker.

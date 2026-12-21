@@ -24,7 +24,7 @@ def meta(**fields) -> str:
   return TrainingModelMetadata(base_model="Qwen/Qwen3-8B", **fields).model_dump_json()
 
 
-def workload(name: str, model_id: str, kind: str, deleting: bool = False, **status: str) -> dict:
+def workload(name: str, model_id: str, kind: str, deleting: bool = False, **status: str | int | list[str]) -> dict:
   metadata = {"name": name} | ({"deletionTimestamp": "2026-10-29T12:05:00Z"} if deleting else {})
   status = {"phase": "Running", "nodeName": "n1", "podName": f"orw-{name}", "gpuUUIDs": [f"GPU-{name}"]} | status
   return {"metadata": metadata, "spec": {"role": "trainer", "modelID": model_id, "trainingKind": kind}, "status": status}
@@ -130,6 +130,30 @@ class InventoryTest(ApiTest):
 
 
 class ActivityTest(ApiTest):
+  def test_only_a_dedicated_sampler_belongs_to_a_run_after_training_ends(self):
+    placed = "2026-10-28T11:30:00Z"
+    sampler = workload("eval", "fft-1", "fft", placedAt=placed, gpuUUIDs=[], deviceCount=1)
+    shared = workload("shared", "Qwen/Qwen3-8B", "lora", placedAt=placed)
+    sampler["spec"]["role"] = shared["spec"]["role"] = "sampler"
+    self.serve_workloads(sampler, shared, workload("trainer", "fft-1", "fft", placedAt=placed))
+    done = {"status": "completed", "completed_at": T - 3600}
+    records = {"model_meta:fft-1": meta(fine_tuning_type="full", **done), "model_meta:lora-1": meta(**done)}
+    path = "/api/v1/inspect/activity?since=2026-10-28T11:00:00Z&until=2026-10-28T12:00:00Z"
+    (lane,) = self.get(f"{path}&run_id=fft-1", None, **records)["lanes"]
+    self.assertEqual((lane["name"], lane["device_count"]), ("eval", 1))
+    self.assertEqual(self.get(f"{path}&run_id=lora-1", None)["lanes"], [])
+
+  def test_plugin_gpu_count_survives_inventory_and_activity_without_device_ids(self):
+    self.serve_workloads(workload("fft-a", "fft-1", "fft", placedAt="2026-10-28T11:30:00Z", gpuUUIDs=[], deviceCount=2))
+    (placement,) = self.get("/api/v1/inspect/inventory", None)["placements"]
+    window = "since=2026-10-28T11:00:00Z&until=2026-10-28T12:00:00Z"
+    (lane,) = self.get(f"/api/v1/inspect/activity?{window}", None)["lanes"]
+    for row in (placement, lane):
+      self.assertEqual((row["device_count"], row["gpu_uuids"]), (2, []))
+    with mock.patch.dict(os.environ, {"OPEN_RL_PROMETHEUS_URL": "http://prometheus:9090"}):
+      query = self.get(f"/api/v1/inspect/query?name=gpu_util&node_id=n1&{window}", None)
+    self.assertIn("GPU UUIDs", query["error"])
+
   def test_a_workloads_lane_joins_its_live_and_released_placements_clipped_to_the_window(self):
     self.serve_workloads(workload("fft-a", "fft-1", "fft", placedAt="2026-10-28T11:30:00Z"))
     self.released("fft-1", "fft-a", ["GPU-fft-a"], T - 3 * 3600, T - 2 * 3600)

@@ -53,6 +53,7 @@ from server.worker_manager import (
   default_metadata,
   owner_id,
   owner_of,
+  plugin_requires_exclusive,
   runtime_of,
 )
 from training import commands
@@ -317,7 +318,8 @@ class Settings(BaseModel):
   sampler_replicas: int = Field(default=1, ge=1, le=8, description="Single-GPU samplers that drain the model's sampling queue together.")
   exclusive: Annotated[bool, BeforeValidator(parse_bool)] = Field(
     default=False,
-    description="A workload no other workload shares. The model gets its own trainer and sampler, and nothing time-slices their GPUs.",
+    description="Give this model its own trainer and sampler on dedicated devices. "
+    "On GPU device-plugin deployments, full fine-tuning defaults to true and rejects false.",
   )
   trainer_backend: Annotated[str, AfterValidator(parse_trainer_backend)] = Field(
     default="pytorch",
@@ -678,7 +680,7 @@ async def _extract_and_persist_model_metadata(
     raise ValueError("Full Fine-Tuning (FFT) is disabled on this Open-RL API server instance")
   # Device plugins allocate whole GPUs. Decide before building metadata so
   # offload, sampler replicas, and gang membership all see the same policy.
-  if fine_tuning_type == "full" and os.getenv("OPEN_RL_GPU_RESOURCE", "").strip():
+  if plugin_requires_exclusive(fine_tuning_type):
     if "exclusive" in settings.model_fields_set and not settings.exclusive:
       raise ValueError("GPU time slicing needs DRA. This device-plugin server requires openrl.exclusive=true for full fine-tuning")
     settings.exclusive = True

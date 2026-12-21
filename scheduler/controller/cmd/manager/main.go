@@ -91,6 +91,9 @@ func main() {
 			setupLog.Error(fmt.Errorf("invalid GPU resource %q or memory label %q", gpuResource, gpuMemoryLabel), "check device plugin configuration")
 			os.Exit(1)
 		}
+		if gpuMemoryLabel == "" {
+			setupLog.Info("GPU memory checks disabled. Set OPEN_RL_GPU_MEMORY_LABEL for mixed GPU pools.")
+		}
 	}
 	if requiredQueue != "" && (len(requiredQueue) > 63 || len(validation.IsDNS1123Subdomain(requiredQueue)) != 0) {
 		setupLog.Error(fmt.Errorf("invalid required queue %q", requiredQueue), "LocalQueue name must fit a pod label")
@@ -112,7 +115,8 @@ func main() {
 
 	// Time-slice seat accounting needs every pod's host memory request.
 	// In device-plugin mode kube-scheduler checks capacity, so a team's
-	// scheduler only needs to watch pods in its own namespace.
+	// scheduler only watches pods in its own namespace. Mixed clusters
+	// use a live pod list when selecting a TPU shape.
 	byObject := map[client.Object]cache.ByObject{
 		&corev1.Node{}: {Label: labels.SelectorFromSet(labels.Set{controller.NodeLabelEnabled: "true"})},
 	}

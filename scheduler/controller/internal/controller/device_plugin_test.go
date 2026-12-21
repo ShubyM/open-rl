@@ -219,19 +219,71 @@ func TestQueuedTPUUsesPluginAdmission(t *testing.T) {
 	}
 }
 
+func TestPluginSwitchReleasesSharedClaim(t *testing.T) {
+	ctx := context.Background()
+	w := trainerWorker("shared", "job")
+	r := newReconciler(t, append(enabledNode(), w)...)
+	settle(t, r, w.Name)
+	claim := claimOf(t, r, w.Name)
+	allocateClaim(t, r, claim)
+
+	// A restarted controller may already have different queue and GPU settings.
+	r.GPUResource = "nvidia.com/gpu"
+	r.RequiredQueue = "openrl-lq"
+	if err := r.Delete(ctx, getWorker(t, r, w.Name)); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, r, w.Name)
+	for name, obj := range map[string]client.Object{
+		claim:                &resourcev1.ResourceClaim{},
+		ledgerNameFor(claim): &openrlv1alpha1.ClaimLedger{},
+		w.Name:               &openrlv1alpha1.Workload{},
+	} {
+		if err := r.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: name}, obj); !apierrors.IsNotFound(err) {
+			t.Fatalf("%T %s survived teardown: %v", obj, name, err)
+		}
+	}
+}
+
+func TestPluginTPUAccountsForSystemPods(t *testing.T) {
+	small := tpuNode("small", "tpu-v5-lite-podslice")[0].(*corev1.Node)
+	large := tpuNode("large", "tpu-v6e-slice")[0].(*corev1.Node)
+	small.Status.Allocatable[corev1.ResourceMemory] = resource.MustParse("64Gi")
+	w := hungryWorker("trainer", "job", "50Gi")
+	w.Spec.Accelerator.Type = openrlv1alpha1.AcceleratorTypeTPU
+	w.Spec.Accelerator.Memory = resource.MustParse("12Gi")
+	r := newReconciler(t, small, large)
+	r.GPUResource = "nvidia.com/gpu"
+	// The namespaced informer sees the nodes but only the API reader sees
+	// the 20Gi daemon on the otherwise preferable 64Gi host.
+	daemon := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "agent", Namespace: "kube-system"},
+		Spec:       hungryWorker("agent", "agent", "20Gi").Spec.Template.Spec,
+	}
+	daemon.Spec.NodeName = small.Name
+	r.reader = newReconciler(t, w, daemon).Client
+	fleet, err := r.readFleet(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tpuShape(requestFrom(w), fleet); got == nil || got.Name != large.Name {
+		t.Fatalf("expected the larger host, got %+v", got)
+	}
+}
+
 func TestPluginStandaloneSampler(t *testing.T) {
 	sampler := worker("eval", "job", openrlv1alpha1.RoleSampler, "10Gi")
 	sampler.Spec.Exclusive = true
 	sampler.Spec.QueueName = "openrl-lq"
 	sampler.Spec.Template.Labels = map[string]string{kueueQueueLabel: "team-b", kueuePodGroupLabel: "old-group"}
-	sampler.Spec.Template.Annotations = map[string]string{kueuePodGroupTotalCountAnno: "2"}
+	sampler.Spec.Template.Annotations = map[string]string{kueuePodGroupLabel: "stale", kueuePodGroupTotalCountAnno: "2"}
 	sampler.Spec.Template.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
 	r := pluginReconciler(t, sampler)
 	r.GPUResource = "example.com/gpu"
 	settle(t, r, sampler.Name)
 	pod := getPod(t, r, "orw-eval")
 	if pod == nil || pod.Labels[kueueQueueLabel] != "openrl-lq" || pod.Labels[kueuePodGroupLabel] != "" ||
-		pod.Annotations[kueuePodGroupTotalCountAnno] != "" || len(pod.Spec.SchedulingGates) != 1 {
+		pod.Annotations[kueuePodGroupLabel] != "" || pod.Annotations[kueuePodGroupTotalCountAnno] != "" || len(pod.Spec.SchedulingGates) != 1 {
 		t.Fatal("standalone sampler must use its own queue and a single admission gate")
 	}
 	req := pod.Spec.Containers[0].Resources.Requests[r.GPUResource]
@@ -354,5 +406,8 @@ func TestDevicePluginPreemptedStandaloneSamplerRespawns(t *testing.T) {
 	respawned := getPod(t, r, "orw-eval")
 	if respawned == nil || !slices.Equal(respawned.Spec.SchedulingGates, []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}) {
 		t.Fatalf("expected stateless standalone sampler to respawn gated in Kueue, got %+v", respawned)
+	}
+	if st := getWorker(t, r, sampler.Name).Status; st.NodeName != "" || st.DeviceCount != 0 || st.MemoryPerDevice != "" || st.ReleasedAt == nil {
+		t.Fatalf("gated replacement still holds the previous GPU: %+v", st)
 	}
 }

@@ -538,6 +538,9 @@ class ExclusiveMetadataTest(ApiServerTest):
       rejected = self.post("create_model", {"base_model": "m", "user_metadata": {**settings, "openrl.exclusive": False}})
       self.assertEqual(rejected.status_code, 400)
       self.assertIn("openrl.exclusive=true", rejected.json()["error"])
+      offload = self.post("create_model", {"base_model": "m", "user_metadata": {**settings, "openrl.fft_cpu_offload": True}})
+      self.assertEqual(offload.status_code, 400)
+      self.assertIn("openrl.fft_cpu_offload=true", offload.json()["error"])
       lora = self.post("create_model", {"base_model": "m"})
       self.assertFalse(self.metadata(lora.json()["request_id"])["exclusive"])
 

@@ -51,8 +51,8 @@ var nodeRoleLabel = map[openrlv1alpha1.WorkerRole]string{
 
 // readFleet folds ResourceSlices, node labels, claims and ledger seats into
 // one snapshot. Claims and ledgers are read through fleetReader so a seat
-// booked one reconcile ago is visible immediately; nodes, slices and foreign
-// pods come from the informer cache.
+// booked one reconcile ago is visible immediately. The DRA informer cache
+// covers nodes, slices and foreign pods.
 func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, error) {
 	var nodes corev1.NodeList
 	if err := r.List(ctx, &nodes, client.MatchingLabels{NodeLabelEnabled: "true"}); err != nil {
@@ -68,14 +68,24 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 
 	fleet := placement.NewFleet()
 	fleet.Nodes = r.poolsFrom(ctx, slices.Items, nodes.Items)
+	if r.GPUResource != "" && len(fleet.Nodes) == 0 {
+		return fleet, nil
+	}
 
 	// kube-scheduler admits a pod against allocatable minus every pod already
 	// on the node, not just the ones this controller placed. Reserving the
 	// rest here keeps the host-memory fit honest, so a shared seat is never
 	// booked on a node whose remaining memory kube-scheduler will refuse.
+	// Only TPU shape selection reaches this point in plugin mode. Its
+	// namespace-scoped informer cannot see kube-system reservations. Read
+	// those once before creating a TPU pod, without a cluster-wide watch.
+	var reader client.Reader = r.Client
+	if r.GPUResource != "" {
+		reader = r.fleetReader()
+	}
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods); err != nil {
-		return nil, fmt.Errorf("list pods: %w", err)
+	if err := reader.List(ctx, &pods); err != nil {
+		return nil, fmt.Errorf("list pods across namespaces for host memory accounting: %w", err)
 	}
 	for node, reserved := range foreignHostBytes(pods.Items, r.Namespace, fleet.Nodes) {
 		if pool, ok := fleet.Nodes[node]; ok {
