@@ -6,12 +6,32 @@ one accelerator and defaults to gpu. Both are fixed at creation and stored on
 the model's metadata record.
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from training.types import FineTuningType
 
 Accelerator = Literal["gpu", "tpu"]
+
+
+def gpu_plugin_resource() -> str:
+  """Return the configured GPU device-plugin resource, or '' when using DRA."""
+  allocator = os.getenv("OPEN_RL_GPU_ALLOCATOR", "dra").strip().lower() or "dra"
+  resource = os.getenv("OPEN_RL_GPU_RESOURCE", "").strip()
+  if allocator == "dra":
+    if resource:
+      raise ValueError("OPEN_RL_GPU_RESOURCE requires OPEN_RL_GPU_ALLOCATOR=device-plugin")
+    return ""
+  if allocator != "device-plugin":
+    raise ValueError(f"OPEN_RL_GPU_ALLOCATOR must be 'dra' or 'device-plugin', got {allocator!r}")
+  resource = resource or "nvidia.com/gpu"
+  domain, sep, name = resource.partition("/")
+  if (
+    not sep or not name or resource.startswith("requests.") or domain in ("kubernetes.io", "k8s.io") or domain.endswith((".kubernetes.io", ".k8s.io"))
+  ):
+    raise ValueError(f"invalid OPEN_RL_GPU_RESOURCE {resource!r}")
+  return resource
 
 
 def parse_accelerator(value: Any) -> Any:

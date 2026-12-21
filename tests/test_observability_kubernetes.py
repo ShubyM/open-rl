@@ -49,10 +49,16 @@ class ProblemTest(unittest.TestCase):
 class KubernetesTest(unittest.TestCase):
   def test_device_plugin_reads_node_capacity_without_dra_permissions(self):
     core, custom = mock.Mock(), mock.Mock()
-    core.list_namespaced_pod.return_value.data = custom.list_namespaced_custom_object.return_value.data = '{"items":[]}'
+    core.list_namespaced_pod.return_value.data = '{"items":[{"metadata":{"name":"orw-tr","labels":{}},"spec":{"nodeName":"n1"},"status":{}}]}'
+    custom.list_namespaced_custom_object.return_value.data = (
+      '{"items":[{"metadata":{"name":"tr"},"spec":{"modelID":"m1","ownerID":"m1-","role":"trainer"},'
+      '"status":{"phase":"Running","podName":"orw-tr","nodeName":"n1","placedAt":"2026-01-01T00:00:00Z","deviceCount":1}}]}'
+    )
     core.list_node.return_value.data = '{"items":[{"metadata":{"name":"n1"},"status":{"capacity":{"example.com/gpu":"4"}}}]}'
     with (
-      mock.patch.dict(os.environ, {"OPEN_RL_GPU_RESOURCE": "example.com/gpu", "OPEN_RL_KUEUE_QUEUE": "training"}),
+      mock.patch.dict(
+        os.environ, {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "example.com/gpu", "OPEN_RL_KUEUE_QUEUE": "training"}
+      ),
       mock.patch("server.observability.kubernetes.kubernetes_api", return_value=(core, custom)),
     ):
       cluster = asyncio.run(kubernetes())
@@ -60,6 +66,8 @@ class KubernetesTest(unittest.TestCase):
     self.assertEqual(cluster["errors"], [])
     self.assertEqual(cluster["nodes"][0]["gpu_capacity"], 4)
     self.assertIsNone(cluster["nodes"][0]["openrl_enabled"])
+    self.assertTrue(cluster["nodes"][0]["device_plugin"])
+    self.assertEqual(cluster["pods"][0]["owner"], "m1")
 
   def test_a_cluster_without_a_client_is_reported_as_unavailable(self):
     with mock.patch("server.observability.kubernetes.kubernetes_api", side_effect=RuntimeError("no kubeconfig")):

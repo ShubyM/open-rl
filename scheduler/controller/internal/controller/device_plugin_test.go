@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	openrlv1alpha1 "github.com/openrl-dev/openrl/scheduler/controller/api/v1alpha1"
 )
@@ -205,9 +206,6 @@ func TestPluginRejectsQueueBypassAndSharing(t *testing.T) {
 		w.Spec.QueueName = tc.queue
 		w.Spec.Exclusive = tc.exclusive
 		r := pluginReconciler(t, w)
-		if !tc.exclusive {
-			r.RequiredQueue = ""
-		}
 		runReconcile(t, r, w.Name)
 		if st := getWorker(t, r, w.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, tc.reason) || getPod(t, r, "orw-trainer") != nil {
 			t.Fatalf("case %+v status %+v", tc, st)
@@ -375,11 +373,15 @@ func TestDevicePluginPreemptedTrainerFailsFastWithoutRespawn(t *testing.T) {
 	r := pluginReconciler(t, trainer)
 	pod := startPluginPod(t, r, trainer.Name, "gpu-a")
 
-	// Kueue marks DisruptionTarget before deleting the pod; fail immediately.
+	// Kueue v0.21 marks TerminationTarget (then deletes with a finalizer); fail immediately.
+	pod.Finalizers = []string{"kueue.x-k8s.io/managed"}
+	if err := r.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
 	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
-		Type:    corev1.DisruptionTarget,
+		Type:    corev1.PodConditionType("TerminationTarget"),
 		Status:  corev1.ConditionTrue,
-		Reason:  "PreemptedByKueue",
+		Reason:  "WorkloadEvicted",
 		Message: "Preempted to accommodate a higher priority Workload",
 	})
 	if err := r.Status().Update(ctx, pod); err != nil {
@@ -387,19 +389,24 @@ func TestDevicePluginPreemptedTrainerFailsFastWithoutRespawn(t *testing.T) {
 	}
 	runReconcile(t, r, trainer.Name)
 	st := getWorker(t, r, trainer.Name).Status
-	if st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "PreemptedByKueue") {
-		t.Fatalf("expected Failed with PreemptedByKueue, got %+v", st)
+	if st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "WorkloadEvicted") {
+		t.Fatalf("expected Failed with WorkloadEvicted, got %+v", st)
 	}
 
 	// Once the pod is gone, clear placement and do not respawn a blank trainer pod.
 	if err := r.Delete(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
+	pod = getPod(t, r, "orw-trainer")
+	pod.Finalizers = nil
+	if err := r.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
 	runReconcile(t, r, trainer.Name)
 	if getPod(t, r, "orw-trainer") != nil {
 		t.Fatal("preempted trainer pod was respawned")
 	}
-	if after := getWorker(t, r, trainer.Name).Status; after.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(after.Reason, "PreemptedByKueue") || after.NodeName != "" || after.ReleasedAt == nil {
+	if after := getWorker(t, r, trainer.Name).Status; after.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(after.Reason, "WorkloadEvicted") || after.NodeName != "" || after.DeviceCount != 0 || after.MemoryPerDevice != "" || after.ReleasedAt == nil {
 		t.Fatalf("lost preemption failure status after pod deletion: %+v", after)
 	}
 }
@@ -421,8 +428,8 @@ func TestDevicePluginPreemptedGangSamplerDoesNotRespawn(t *testing.T) {
 	if getPod(t, r, "orw-sampler") != nil {
 		t.Fatal("preempted gang sampler pod was respawned into a dead PodGroup")
 	}
-	if st := getWorker(t, r, sampler.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "preempted") {
-		t.Fatalf("expected gang sampler Failed after pod loss, got %+v", st)
+	if st := getWorker(t, r, sampler.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "preempted") || st.NodeName != "" || st.DeviceCount != 0 || st.MemoryPerDevice != "" {
+		t.Fatalf("expected gang sampler Failed with cleared placement after pod loss, got %+v", st)
 	}
 }
 
@@ -456,26 +463,77 @@ func (f forbiddenPodListReader) List(ctx context.Context, list client.ObjectList
 	return f.Reader.List(ctx, list, opts...)
 }
 
-func TestPluginTPUForbiddenExpires(t *testing.T) {
-	w := tpuWorker("trainer", "job")
-	w.Spec.Exclusive = true
-	w.Spec.QueueName = "openrl-lq"
+func TestPluginTPUForbidden(t *testing.T) {
+	ctx := context.Background()
 	nodes := tpuNode("tpu", "tpu-v6e-slice")
 	nodes[0].(*corev1.Node).Labels[NodeLabelKueue] = "true"
-	r := pluginReconciler(t, append(nodes, w)...)
-	r.PlacementTimeout = time.Minute
+	fresh, live := tpuWorker("fresh", "j1"), tpuWorker("live", "j2")
+	for _, w := range []*openrlv1alpha1.Workload{fresh, live} {
+		w.Spec.Exclusive, w.Spec.QueueName = true, "openrl-lq"
+	}
+	r := pluginReconciler(t, append(nodes, fresh, live)...)
+	r.PlacementTimeout = 0
+	pod := startPluginPod(t, r, live.Name, "tpu")
+	_ = r.Delete(ctx, pod)
 	r.reader = forbiddenPodListReader{r.Client}
-	runReconcile(t, r, w.Name)
-	if st := getWorker(t, r, w.Name).Status; st.Phase != openrlv1alpha1.PhasePending {
-		t.Fatalf("expected Pending before timeout, got %+v", st)
+	runReconcile(t, r, fresh.Name)
+	runReconcile(t, r, live.Name)
+	if st := getWorker(t, r, fresh.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "list pods across namespaces") {
+		t.Fatalf("expected immediate Failed at timeout 0, got %+v", st)
 	}
-	cur := getWorker(t, r, w.Name)
-	cur.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Minute))
-	if err := r.Status().Update(context.Background(), cur); err != nil {
-		t.Fatal(err)
+	if st := getWorker(t, r, live.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "preempted") || st.NodeName != "" || st.ReleasedAt == nil {
+		t.Fatalf("lost TPU trainer masked by forbidden pod list: %+v", st)
 	}
-	runReconcile(t, r, w.Name)
-	if st := getWorker(t, r, w.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "permission") {
-		t.Fatalf("expected Failed after timeout, got %+v", st)
+}
+
+func TestPluginNodeWatchAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	a, b := trainerWorker("a", "ja"), trainerWorker("b", "jb")
+	a.Spec.Exclusive, a.Spec.QueueName, b.Spec.Exclusive, b.Spec.QueueName = true, "openrl-lq", true, "openrl-lq"
+	r := pluginReconciler(t, a, b)
+	startPluginPod(t, r, "a", "gpu-a")
+	podB := startPluginPod(t, r, "b", "gpu-b")
+
+	// Queue change keeps running trainer tracked; retained PodFailed clears placement.
+	r.RequiredQueue = "new-lq"
+	runReconcile(t, r, "a")
+	if st := getWorker(t, r, "a").Status; st.Phase != openrlv1alpha1.PhaseRunning || st.NodeName != "gpu-a" {
+		t.Fatalf("queue change failed live trainer: %+v", st)
+	}
+	podB.Status.Phase = corev1.PodFailed
+	_ = r.Status().Update(ctx, podB)
+	runReconcile(t, r, "b")
+	if st := getWorker(t, r, "b").Status; st.Phase != openrlv1alpha1.PhaseFailed || st.NodeName != "" || st.DeviceCount != 0 || st.MemoryPerDevice != "" || st.ReleasedAt == nil {
+		t.Fatalf("terminal plugin pod still holds placement: %+v", st)
+	}
+
+	// Unlabeled node predicate ignores non-delete updates and wakes only bound workloads.
+	unlabeled := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-a"}}
+	enabled := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-c", Labels: map[string]string{NodeLabelEnabled: "true"}}}
+	pred := nodeWatchPredicate(true)
+	if pred.Create(event.CreateEvent{Object: unlabeled}) || pred.Update(event.UpdateEvent{ObjectOld: unlabeled, ObjectNew: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-a", Labels: map[string]string{"x": "1"}}}}) || !pred.Delete(event.DeleteEvent{Object: unlabeled}) || !pred.Create(event.CreateEvent{Object: enabled}) {
+		t.Fatal("unexpected plugin node watch predicate behavior")
+	}
+	if reqs := r.nodeWatchRequests(ctx, unlabeled); len(reqs) != 1 || reqs[0].Name != "a" {
+		t.Fatalf("expected only a woken for gpu-a, got %+v", reqs)
+	}
+	if len(r.nodeWatchRequests(ctx, enabled)) != 2 || len(r.nodeWatchRequests(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "other"}})) != 0 {
+		t.Fatal("unexpected nodeWatchRequests fanout")
+	}
+	_ = r.Delete(ctx, unlabeled)
+	runReconcile(t, r, "a")
+	if st := getWorker(t, r, "a").Status; st.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(st.Reason, "node gpu-a no longer exists") {
+		t.Fatalf("expected Failed on deleted unlabeled node, got %+v", st)
+	}
+
+	// DRA keeps unqueued shared FFT under RequiredQueue and retains TPU WaitingForCapacity prefix.
+	shared, tw := trainerWorker("shared", "js"), tpuWorker("tpu-tr", "jt")
+	dra := newReconciler(t, append(append(enabledNode(), tpuNode("tpu", "tpu-v6e-slice")...), shared, tw)...)
+	dra.RequiredQueue = "openrl-lq"
+	settle(t, dra, shared.Name, tw.Name)
+	markUnschedulable(t, dra, tw.Name, time.Now())
+	runReconcile(t, dra, tw.Name)
+	if getWorker(t, dra, shared.Name).Status.Phase == openrlv1alpha1.PhaseFailed || !strings.HasPrefix(getWorker(t, dra, tw.Name).Status.Reason, "WaitingForCapacity:") {
+		t.Fatalf("DRA regression: shared=%+v tpu=%q", getWorker(t, dra, shared.Name).Status, getWorker(t, dra, tw.Name).Status.Reason)
 	}
 }

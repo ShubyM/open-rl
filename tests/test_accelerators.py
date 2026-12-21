@@ -1,7 +1,28 @@
+import os
 import unittest
+from unittest.mock import patch
 
-from server.accelerators import check_supported, parse_accelerator, pod_spec
+from server.accelerators import check_supported, gpu_plugin_resource, parse_accelerator, pod_spec
 from server.model_metadata import TrainingModelMetadata
+
+
+class GpuPluginResourceTest(unittest.TestCase):
+  def test_gpu_plugin_resource(self) -> None:
+    for env, want in (
+      ({}, ""),
+      ({"OPEN_RL_GPU_ALLOCATOR": "device-plugin"}, "nvidia.com/gpu"),
+      ({"OPEN_RL_GPU_ALLOCATOR": "DEVICE-PLUGIN", "OPEN_RL_GPU_RESOURCE": "example.com/gpu"}, "example.com/gpu"),
+    ):
+      with patch.dict(os.environ, env, clear=True):
+        self.assertEqual(gpu_plugin_resource(), want)
+    for env in (
+      {"OPEN_RL_GPU_RESOURCE": "nvidia.com/gpu"},
+      {"OPEN_RL_GPU_ALLOCATOR": "bogus"},
+      {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "gpu"},
+      {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "foo.k8s.io/gpu"},
+    ):
+      with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError):
+        gpu_plugin_resource()
 
 
 class ParseAcceleratorTest(unittest.TestCase):

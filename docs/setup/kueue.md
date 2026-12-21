@@ -202,11 +202,11 @@ except tinker.RequestFailedError:
   tc = sc.create_training_client_from_state_with_optimizer(ckpt, user_metadata=meta).result()
 ```
 
-## 6. GPU Attachment (DRA Today, Device Plugin Next)
+## 6. GPU Attachment (DRA and Device Plugin)
 
-The queues, gang admission, and preemption flow above stay the same across GPU allocators because Kueue tracks quota under nvidia.com/gpu. Today OpenRL workers use DRA, so team pods sharing the same pool need a matching ResourceClaimTemplate for gpu.nvidia.com, plus an explicit nvidia.com/gpu NoSchedule toleration on GKE (OpenRL worker pods already include it).
+The queues, gang admission, and preemption flow above stay the same across GPU allocators because Kueue tracks quota under nvidia.com/gpu. The default DRA deployment (`OPEN_RL_GPU_ALLOCATOR=dra`) uses ResourceClaimTemplate for gpu.nvidia.com, so team pods sharing the same pool need a matching ResourceClaimTemplate and an explicit nvidia.com/gpu NoSchedule toleration on GKE (OpenRL worker pods already include it).
 
-Once NVIDIA device-plugin support lands in OpenRL, drop deviceClassMappings from Step 1, skip ResourceClaimTemplate and the extra GKE toleration, and request nvidia.com/gpu directly in container resource limits.
+For clusters using a Kubernetes GPU device plugin without DRA, deploy with `OPEN_RL_GPU_ALLOCATOR=device-plugin` (and optional `OPEN_RL_GPU_RESOURCE`, defaulting to `nvidia.com/gpu`) via [k8s/deploy/kueue/README.md](../../k8s/deploy/kueue/README.md). Drop `deviceClassMappings` from Step 1, skip `ResourceClaimTemplate`, and request `nvidia.com/gpu` directly in container resource limits.
 
 ## 7. Verify
 

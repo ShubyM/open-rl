@@ -4,9 +4,9 @@ A dedicated RL trainer and its samplers can partially start and deadlock under G
 
 ## GPU device plugins
 
-The [Kueue overlay](../../k8s/deploy/kueue/README.md) sets the same `OPEN_RL_KUEUE_QUEUE` and `OPEN_RL_GPU_RESOURCE` on the API server and scheduler. The scheduler requests whole GPUs on the worker container with equal requests and limits. It can submit pods with zero live GPU nodes. Kueue chooses the pool, and Kubernetes binds the pod. Queued GPU workers need no OpenRL node labels, DRA objects or ledger seats.
+The [Kueue overlay](../../k8s/deploy/kueue/README.md) sets the same `OPEN_RL_KUEUE_QUEUE` and `OPEN_RL_GPU_ALLOCATOR=device-plugin` on the API server and scheduler (with `OPEN_RL_GPU_RESOURCE` defaulting to `nvidia.com/gpu`). The scheduler requests whole GPUs on the worker container with equal requests and limits. It can submit pods with zero live GPU nodes. Kueue chooses the pool, and Kubernetes binds the pod. Queued GPU workers need no OpenRL node labels, DRA objects or ledger seats.
 
-The overlay enables `OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory`. Publish that key in MiB on every GPU flavor and its nodes so required affinity filters the flavors **before** quota reservation and the nodes at binding. A worker requesting 34 GiB skips a 24 GiB flavor even if the smaller pool has idle quota.
+For mixed GPU sizes, uncomment `OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory` in the overlay and publish that key in MiB on every GPU flavor and its nodes so required affinity filters the flavors **before** quota reservation and the nodes at binding. A worker requesting 34 GiB skips a 24 GiB flavor even if the smaller pool has idle quota. It stays commented out by default so homogeneous pools and GKE pools without GPU Feature Discovery schedule out of the box.
 
 Full fine-tuning uses dedicated devices, including when evaluating a checkpoint saved under shared DRA placement. An evaluation sampler queues alone after training ends. LoRA adapters can still share a process, with one quota request per worker pod.
 

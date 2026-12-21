@@ -28,7 +28,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from server import openrl_status, proto_codec
 from server import telemetry as run_records
-from server.accelerators import Accelerator, check_supported, parse_accelerator
+from server.accelerators import Accelerator, check_supported, gpu_plugin_resource, parse_accelerator
 from server.lora_snapshots import snapshot_name, snapshot_root
 from server.model_metadata import (
   TrainingModelMetadata,
@@ -680,7 +680,7 @@ async def _extract_and_persist_model_metadata(
     raise ValueError("Full Fine-Tuning (FFT) is disabled on this Open-RL API server instance")
   # Device plugins allocate whole GPUs. Decide before building metadata so
   # offload, sampler replicas, and gang membership all see the same policy.
-  if plugin_requires_exclusive(fine_tuning_type):
+  if plugin_requires_exclusive(fine_tuning_type, settings.trainer_accel_prefs, settings.sampler_accel_prefs):
     if "exclusive" in settings.model_fields_set and not settings.exclusive:
       raise ValueError("GPU time slicing needs DRA. This device-plugin server requires openrl.exclusive=true for full fine-tuning")
     settings.exclusive = True
@@ -1084,6 +1084,7 @@ async def lifespan(_: FastAPI):
   task = None
   check_sampler_backend()
   check_lora_jobs_per_runtime()
+  gpu_plugin_resource()
   from server.estimator import check_fft_trainer_host_memory
 
   check_fft_trainer_host_memory()

@@ -233,7 +233,13 @@ async def active_runs(lanes: list[dict], low: float, high: float) -> None:
       ops, samples = records[run]
       mine = [r for r in ops if r.get("pod") == lane["pod"]] if lane["role"] == "trainer" else samples
       inside = [r for r in mine if r.get("started_at") is not None and r["started_at"] < high and r["at"] > low]
-      spans = [[max(low, r["started_at"]), min(high, r["at"])] for r in inside]
+      spans = [
+        [max(a, lo), min(b, hi)]
+        for r in inside
+        for a, b in ((max(low, r["started_at"]), min(high, r["at"])),)
+        for lo, hi in lane["intervals"]
+        if max(a, lo) < min(b, hi)
+      ]
       if spans:
         lane["active"][run] = merge(spans)
 

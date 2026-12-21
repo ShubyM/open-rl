@@ -893,7 +893,7 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
   def test_plugin_fft_eval_queues_bare_models_and_weights_from_shared_dra_jobs(self) -> None:
     saved = {"base_model": "Qwen/Qwen3-4B", "fine_tuning_type": "full", "recipe": "rl", "exclusive": False, "status": "completed"}
     s = self.store_with("old-job", saved)
-    env = {"OPEN_RL_ENABLE_FFT": "true", "OPEN_RL_GPU_RESOURCE": "nvidia.com/gpu", "OPEN_RL_KUEUE_QUEUE": "openrl-lq"}
+    env = {"OPEN_RL_ENABLE_FFT": "true", "OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_KUEUE_QUEUE": "openrl-lq"}
     with patch.dict(os.environ, env), patch("server.worker_manager.get_state_store", return_value=s):
       self.manager.ensure(saved["base_model"], "sampler")
       self.manager.ensure("old-job", "sampler")

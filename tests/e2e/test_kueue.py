@@ -53,12 +53,16 @@ def cq_usage(name: str) -> dict[str, int]:
 
 def cq_nominal_gpus(name: str) -> int:
   spec = kctl_json("get", "clusterqueue", name).get("spec", {})
-  return sum(
-    int(r["nominalQuota"])
-    for group in spec.get("resourceGroups", [])
-    for flavor in group["flavors"]
-    for r in flavor["resources"]
-    if r["name"] == GPU_RESOURCE
+  # A single-PodSet Job fits against one flavor at a time, so take max rather than sum.
+  return max(
+    (
+      int(r["nominalQuota"])
+      for group in spec.get("resourceGroups", [])
+      for flavor in group["flavors"]
+      for r in flavor["resources"]
+      if r["name"] == GPU_RESOURCE
+    ),
+    default=0,
   )
 
 
@@ -172,13 +176,19 @@ def test_kueue_cohort_borrow_preempt_and_resume() -> None:
   def orw_pods() -> list[dict[str, Any]]:
     return [p for p in kctl_json("get", "pods", "-n", NS)["items"] if p["metadata"]["name"].startswith("orw-")]
 
-  def cleanup() -> None:
-    for ns in (team_a, team_b):
-      kctl("delete", "jobs", "-n", ns, "--all", "--ignore-not-found=true", "--wait=false", check=False)
-    kctl("delete", "workloads.openrl.io", "-n", NS, "--all", "--ignore-not-found=true", "--wait=false", check=False)
-    wait_for("queues and worker pods idle", lambda: not orw_pods() and all(cq_usage(q)["gpu_total"] == 0 for q in cqs), timeout=120)
+  test_jobs = ((team_a, "team-a-train"), (team_a, "team-a-reclaim"), (team_b, "team-b-eval"), (team_b, "team-b-reclaim"))
+
+  def cleanup(created_workloads: bool = False) -> None:
+    for ns, name in test_jobs:
+      kctl("delete", "job", name, "-n", ns, "--ignore-not-found=true", "--wait=false", check=False)
+    if created_workloads:
+      for item in kctl_json("get", "workloads.openrl.io", "-n", NS)["items"]:
+        kctl("delete", "workloads.openrl.io", item["metadata"]["name"], "-n", NS, "--ignore-not-found=true", "--wait=false", check=False)
+    wait_for("test jobs cleared", lambda: not any(kctl("get", "job", n, "-n", ns, check=False).strip() for ns, n in test_jobs), timeout=120)
 
   cleanup()
+  if orw_pods() or any(cq_usage(q)["gpu_total"] > 0 or cq_usage(q)["pending"] > 0 for q in cqs):
+    pytest.skip("ClusterQueues or target namespace already have active workloads; refusing to delete unrelated jobs")
   sc = tinker.ServiceClient(base_url=base_url(), api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"))
   try:
     # 1. Leave 1 GPU free; a 2-GPU exclusive RL PodGroup must stay SchedulingGated with 0 borrowed.
@@ -236,4 +246,5 @@ def test_kueue_cohort_borrow_preempt_and_resume() -> None:
     assert loss2 < loss1, f"Expected resumed loss ({loss2}) < initial loss ({loss1})"
     sc.close("success").result()
   finally:
-    cleanup()
+    cleanup(created_workloads=True)
+    wait_for("queues and worker pods idle", lambda: not orw_pods() and all(cq_usage(q)["gpu_total"] == 0 for q in cqs), timeout=120)

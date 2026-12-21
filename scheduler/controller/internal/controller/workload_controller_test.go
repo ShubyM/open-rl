@@ -161,6 +161,9 @@ func newReconciler(t *testing.T, objects ...client.Object) *WorkloadReconciler {
 	c := fake.NewClientBuilder().
 		WithScheme(testScheme(t)).
 		WithObjects(objects...).
+		WithIndex(&corev1.Pod{}, "spec.nodeName", func(obj client.Object) []string {
+			return []string{obj.(*corev1.Pod).Spec.NodeName}
+		}).
 		WithStatusSubresource(&openrlv1alpha1.Workload{}, &corev1.Pod{}).
 		Build()
 	return &WorkloadReconciler{

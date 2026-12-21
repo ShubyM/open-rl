@@ -12,9 +12,11 @@ configMapGenerator:
   - name: open-rl-admission
     literals:
       - OPEN_RL_KUEUE_QUEUE=openrl-lq
-      - OPEN_RL_GPU_RESOURCE=nvidia.com/gpu
-      # Publish this MiB label on every GPU ResourceFlavor and matching node.
-      - OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory
+      - OPEN_RL_GPU_ALLOCATOR=device-plugin
+      # Optional override for non-NVIDIA extended resources (defaults to nvidia.com/gpu).
+      # - OPEN_RL_GPU_RESOURCE=nvidia.com/gpu
+      # Opt in for mixed GPU sizes; publish this MiB label on every GPU ResourceFlavor and matching node.
+      # - OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory
 
 patches:
   # Never manage or delete a pre-existing namespace from this overlay.

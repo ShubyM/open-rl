@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 from accel_timeslicer.time_slicer import time_slicing_enabled
 from accel_timeslicer.workload import TRAINER_TIME_SLICE_GROUP, workload_job_id
+from server.accelerators import Accelerator, gpu_plugin_resource
 from server.estimator import footprint
 from server.model_metadata import TrainingModelMetadata, decode_model_metadata, runtime_name
 from server.sampling_dispatcher import tmp_root
@@ -43,9 +44,9 @@ def metadata_for(model_id: str) -> TrainingModelMetadata | None:
   return decode_model_metadata(get_state_store().get_value_sync(f"open_rl:model_meta:{model_id}"))
 
 
-def plugin_requires_exclusive(fine_tuning_type: str) -> bool:
+def plugin_requires_exclusive(fine_tuning_type: str, trainer: Accelerator, sampler: Accelerator) -> bool:
   """FFT needs a dedicated GPU under a device plugin. LoRA jobs can still share a runtime."""
-  return fine_tuning_type == "full" and bool(os.getenv("OPEN_RL_GPU_RESOURCE", "").strip())
+  return fine_tuning_type == "full" and "gpu" in (trainer, sampler) and bool(gpu_plugin_resource())
 
 
 def default_metadata(model_id: str) -> TrainingModelMetadata:
@@ -66,9 +67,8 @@ def runtime_of(model_id: str) -> tuple[TrainingModelMetadata, str, bool]:
   meta = metadata_for(model_id) or default_metadata(model_id)
   # A sampler can reopen weights trained under DRA. Apply the current deployment's
   # policy to this launch without rewriting the saved training configuration.
-  if plugin_requires_exclusive(meta.fine_tuning_type):
+  if plugin_requires_exclusive(meta.fine_tuning_type, meta.trainer_accel_prefs, meta.sampler_accel_prefs):
     meta.exclusive = True
-    meta.full_config.cpu_offload = False
   is_lora = meta.fine_tuning_type == "lora"
   return meta, meta.runtime(model_id), is_lora
 

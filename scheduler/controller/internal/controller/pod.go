@@ -44,6 +44,7 @@ const podClaimName = "gpu"
 // finalizer and finish the Workload automatically once pods terminate.
 const (
 	kueueKeyPrefix              = "kueue.x-k8s.io/"
+	kueueAdmissionGate          = "kueue.x-k8s.io/admission"
 	kueueQueueLabel             = "kueue.x-k8s.io/queue-name"
 	kueuePodGroupLabel          = "kueue.x-k8s.io/pod-group-name"
 	kueuePodGroupTotalCountAnno = "kueue.x-k8s.io/pod-group-total-count"
@@ -231,7 +232,7 @@ func workerIndex(containers []corev1.Container, name string) int {
 	return slices.IndexFunc(containers, func(c corev1.Container) bool { return c.Name == name })
 }
 
-// validateTemplate checks the worker exists before we copy the pod spec.
+// workerContainer relies on validateTemplate having verified the worker exists.
 func workerContainer(pod *corev1.Pod, worker *openrlv1alpha1.Workload) *corev1.Container {
 	return &pod.Spec.Containers[workerIndex(pod.Spec.Containers, workerContainerName(worker))]
 }
@@ -395,7 +396,7 @@ func attachWorkerContainerClaim(pod *corev1.Pod, worker *openrlv1alpha1.Workload
 	workerContainer(pod, worker).Resources.Claims = []corev1.ResourceClaim{{Name: podClaimName}}
 }
 
-// Strip every Kueue key from the template so queue, gang, priority, and
+// Strip kueue.x-k8s.io/ keys from the template so queue, gang, priority, and
 // prebuilt-workload controls come only from the Workload spec.
 func (r *WorkloadReconciler) attachKueueMetadata(pod *corev1.Pod, worker *openrlv1alpha1.Workload) {
 	isKueueKey := func(k, _ string) bool { return strings.HasPrefix(k, kueueKeyPrefix) }
@@ -406,7 +407,7 @@ func (r *WorkloadReconciler) attachKueueMetadata(pod *corev1.Pod, worker *openrl
 	}
 	if r.GPUResource != "" {
 		// If the pod webhook skips this namespace, keep the pod gated.
-		gate := corev1.PodSchedulingGate{Name: "kueue.x-k8s.io/admission"}
+		gate := corev1.PodSchedulingGate{Name: kueueAdmissionGate}
 		if !slices.Contains(pod.Spec.SchedulingGates, gate) {
 			pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, gate)
 		}

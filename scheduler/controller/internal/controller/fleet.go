@@ -77,14 +77,19 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 	// rest here keeps the host-memory fit honest, so a shared seat is never
 	// booked on a node whose remaining memory kube-scheduler will refuse.
 	// Only TPU shape selection reaches this point in plugin mode. Its
-	// namespace-scoped informer cannot see kube-system reservations. Read
-	// those once before creating a TPU pod, without a cluster-wide watch.
-	var reader client.Reader = r.Client
-	if r.GPUResource != "" {
-		reader = r.fleetReader()
-	}
+	// namespace-scoped informer cannot see kube-system reservations. Query
+	// each candidate TPU node with a server-side spec.nodeName filter so a
+	// large shared cluster never transfers every pod.
 	var pods corev1.PodList
-	if err := reader.List(ctx, &pods); err != nil {
+	if r.GPUResource != "" {
+		for name := range fleet.Nodes {
+			var onNode corev1.PodList
+			if err := r.fleetReader().List(ctx, &onNode, client.MatchingFields{"spec.nodeName": name}); err != nil {
+				return nil, fmt.Errorf("list pods on node %s for host memory accounting: %w", name, err)
+			}
+			pods.Items = append(pods.Items, onNode.Items...)
+		}
+	} else if err := r.Client.List(ctx, &pods); err != nil {
 		return nil, fmt.Errorf("list pods across namespaces for host memory accounting: %w", err)
 	}
 	for node, reserved := range foreignHostBytes(pods.Items, r.Namespace, fleet.Nodes) {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -46,6 +47,7 @@ func main() {
 		namespace        string
 		deviceClass      string
 		deviceDriver     string
+		gpuAllocator     string
 		gpuResource      string
 		gpuMemoryLabel   string
 		requiredQueue    string
@@ -63,7 +65,8 @@ func main() {
 	flag.StringVar(&namespace, "namespace", env("OPEN_RL_WORKER_NAMESPACE", "openrl-system"), "Namespace holding workers, claims and pods.")
 	flag.StringVar(&deviceClass, "device-class", env("OPEN_RL_DEVICE_CLASS", "gpu.nvidia.com"), "DeviceClass generated claims request.")
 	flag.StringVar(&deviceDriver, "device-driver", env("OPEN_RL_DEVICE_DRIVER", ""), "Driver publishing the ResourceSlices. Defaults to the device class.")
-	flag.StringVar(&gpuResource, "gpu-resource", env("OPEN_RL_GPU_RESOURCE", ""), "Device-plugin extended resource for dedicated GPUs (e.g. nvidia.com/gpu). Empty uses DRA and supports sharing.")
+	flag.StringVar(&gpuAllocator, "gpu-allocator", env("OPEN_RL_GPU_ALLOCATOR", "dra"), "GPU allocator mode: dra (default, supports sharing) or device-plugin (dedicated GPUs).")
+	flag.StringVar(&gpuResource, "gpu-resource", env("OPEN_RL_GPU_RESOURCE", ""), "Optional device-plugin extended resource override (defaults to nvidia.com/gpu when gpu-allocator=device-plugin).")
 	flag.StringVar(&gpuMemoryLabel, "gpu-memory-label", env("OPEN_RL_GPU_MEMORY_LABEL", ""), "Optional node label with minimum per-GPU memory in MiB in device-plugin mode (e.g. nvidia.com/gpu.memory). Empty skips memory node affinity.")
 	flag.StringVar(&requiredQueue, "required-queue", env("OPEN_RL_KUEUE_QUEUE", ""), "Only accept workers targeting this LocalQueue. Empty allows any queue or none.")
 	flag.DurationVar(&retryInterval, "retry-interval", envDuration("OPEN_RL_RECONCILE_INTERVAL", 10*time.Second), "How often an unplaced worker is retried.")
@@ -83,20 +86,16 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	setupLog := ctrl.Log.WithName("setup")
 
-	if gpuResource != "" {
-		domain, _, qualified := strings.Cut(gpuResource, "/")
-		reserved := domain == "kubernetes.io" || strings.HasSuffix(domain, ".kubernetes.io") ||
-			domain == "k8s.io" || strings.HasSuffix(domain, ".k8s.io")
-		if !qualified || strings.HasPrefix(gpuResource, "requests.") || reserved ||
-			len(validation.IsQualifiedName(gpuResource)) != 0 ||
-			(gpuMemoryLabel != "" && len(validation.IsQualifiedName(gpuMemoryLabel)) != 0) {
-			setupLog.Error(fmt.Errorf("invalid GPU resource %q or memory label %q", gpuResource, gpuMemoryLabel), "check device plugin configuration")
-			os.Exit(1)
-		}
-		if gpuMemoryLabel == "" {
-			setupLog.Info("GPU memory checks disabled. Set OPEN_RL_GPU_MEMORY_LABEL for mixed GPU pools.")
-		}
+	var err error
+	gpuAllocator, gpuResource, gpuMemoryLabel, err = parseGPUAllocator(gpuAllocator, gpuResource, gpuMemoryLabel)
+	if err != nil {
+		setupLog.Error(err, "check GPU allocator configuration")
+		os.Exit(1)
 	}
+	if gpuResource != "" && gpuMemoryLabel == "" {
+		setupLog.Info("GPU memory checks disabled. Set OPEN_RL_GPU_MEMORY_LABEL for mixed GPU pools.")
+	}
+	requiredQueue = strings.TrimSpace(requiredQueue)
 	if requiredQueue != "" && (len(requiredQueue) > 63 || len(validation.IsDNS1123Subdomain(requiredQueue)) != 0) {
 		setupLog.Error(fmt.Errorf("invalid required queue %q", requiredQueue), "LocalQueue name must fit a pod label")
 		os.Exit(1)
@@ -117,13 +116,16 @@ func main() {
 
 	// Time-slice seat accounting needs every pod's host memory request.
 	// In device-plugin mode kube-scheduler checks capacity, so a team's
-	// scheduler only watches pods in its own namespace. Mixed clusters
-	// use a live pod list when selecting a TPU shape.
-	byObject := map[client.Object]cache.ByObject{
-		&corev1.Node{}: {Label: labels.SelectorFromSet(labels.Set{controller.NodeLabelEnabled: "true"})},
-	}
+	// scheduler only watches pods in its own namespace (mixed clusters use a
+	// live pod list when selecting a TPU shape), while nodes stay cached
+	// unfiltered so unlabeled Kueue GPU nodes resolve locally and deliver
+	// delete events for fail-fast node-loss detection.
+	byObject := map[client.Object]cache.ByObject{}
 	if gpuResource == "" {
+		byObject[&corev1.Node{}] = cache.ByObject{Label: labels.SelectorFromSet(labels.Set{controller.NodeLabelEnabled: "true"})}
 		byObject[&corev1.Pod{}] = cache.ByObject{Namespaces: map[string]cache.Config{cache.AllNamespaces: {}}}
+	} else {
+		byObject[&corev1.Node{}] = cache.ByObject{Transform: slimNode}
 	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                  scheme,
@@ -132,11 +134,10 @@ func main() {
 		LeaderElection:          leaderElection,
 		LeaderElectionNamespace: namespace,
 		LeaderElectionID:        "placement.openrl.io",
-		// Workers, claims, pods and ConfigMaps are all namespaced; nodes and
-		// ResourceSlices are cluster-scoped. Nodes are cached only if the
-		// operator opted them in: placement never reads any other node, and an
-		// unfiltered informer would deliver every kubelet heartbeat in the
-		// cluster to this controller's watch.
+		// Workers, claims, pods and ConfigMaps are namespaced; nodes and
+		// ResourceSlices are cluster-scoped. In DRA mode nodes are cached only
+		// if opted in; in device-plugin mode the node watch predicate filters
+		// out unrelated events on unlabeled nodes.
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{namespace: {}},
 			ByObject:          byObject,
@@ -179,11 +180,62 @@ func main() {
 	}
 
 	setupLog.Info("placing workers", "namespace", namespace, "deviceClass", deviceClass, "deviceDriver", deviceDriver,
-		"gpuResource", gpuResource, "gpuMemoryLabel", gpuMemoryLabel, "requiredQueue", requiredQueue, "strategy", strategy, "maxSeatsPerClaim", maxSeats)
+		"gpuAllocator", gpuAllocator, "gpuResource", gpuResource, "gpuMemoryLabel", gpuMemoryLabel, "requiredQueue", requiredQueue, "strategy", strategy, "maxSeatsPerClaim", maxSeats)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "manager exited")
 		os.Exit(1)
 	}
+}
+
+func parseGPUAllocator(allocator, resource, memoryLabel string) (string, string, string, error) {
+	allocator = strings.ToLower(strings.TrimSpace(allocator))
+	if allocator == "" {
+		allocator = "dra"
+	}
+	resource = strings.TrimSpace(resource)
+	memoryLabel = strings.TrimSpace(memoryLabel)
+	switch allocator {
+	case "dra":
+		if resource != "" {
+			return "", "", "", fmt.Errorf("gpu-resource %q requires gpu-allocator=device-plugin", resource)
+		}
+		return allocator, "", memoryLabel, nil
+	case "device-plugin":
+		if resource == "" {
+			resource = "nvidia.com/gpu"
+		}
+		domain, _, qualified := strings.Cut(resource, "/")
+		reserved := domain == "kubernetes.io" || strings.HasSuffix(domain, ".kubernetes.io") ||
+			domain == "k8s.io" || strings.HasSuffix(domain, ".k8s.io")
+		if !qualified || strings.HasPrefix(resource, "requests.") || reserved || len(validation.IsQualifiedName(resource)) != 0 {
+			return "", "", "", fmt.Errorf("invalid gpu-resource %q", resource)
+		}
+		if memoryLabel != "" && len(validation.IsQualifiedName(memoryLabel)) != 0 {
+			return "", "", "", fmt.Errorf("invalid gpu-memory-label %q", memoryLabel)
+		}
+		return allocator, resource, memoryLabel, nil
+	default:
+		return "", "", "", fmt.Errorf("invalid gpu-allocator %q (expected dra or device-plugin)", allocator)
+	}
+}
+
+// slimNode drops unused fields (such as image lists, conditions, and managed
+// fields) from the unfiltered plugin-mode Node cache.
+func slimNode(obj any) (any, error) {
+	n, ok := obj.(*corev1.Node)
+	if !ok {
+		return obj, nil
+	}
+	return &corev1.Node{
+		TypeMeta: n.TypeMeta,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            n.Name,
+			Labels:          n.Labels,
+			ResourceVersion: n.ResourceVersion,
+			UID:             n.UID,
+		},
+		Status: corev1.NodeStatus{Allocatable: n.Status.Allocatable},
+	}, nil
 }
 
 func env(key, fallback string) string {

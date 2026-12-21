@@ -13,7 +13,9 @@ authenticate team membership or accept a queue name from client metadata.
    for the target namespace. Scope queueing to pods labeled with
    `kueue.x-k8s.io/queue-name` (`manageJobsWithoutQueueName: false`) so Redis,
    the scheduler, the API server, and CPU dispatchers start without waiting on
-   a queue.
+   a queue. If the namespace also has a `LocalQueue` literally named `default`,
+   Kueue v0.21 attaches it and suspends unqueued pods anyway; add a
+   `podSelector` matching `kueue.x-k8s.io/queue-name` when `default` exists.
 2. Pre-create the target namespace, `open-rl-shared-pvc` (ReadWriteMany), and
    the `LocalQueue`. This overlay intentionally excludes the `Namespace` object
    so `kubectl delete -k` never deletes a shared or team namespace.
@@ -22,28 +24,39 @@ authenticate team membership or accept a queue name from client metadata.
    server stamps the queue on each Workload, and the scheduler rejects missing
    or mismatched queues. Keep the hashed ConfigMap reference on both
    deployments so config changes roll both pods.
-4. Set `OPEN_RL_GPU_RESOURCE` to the extended resource advertised by the GPU
-   device plugin and covered by the `ClusterQueue` (typically `nvidia.com/gpu`).
-   Queued GPU pods need no `openrl.io/*` node labels.
-5. Publish `OPEN_RL_GPU_MEMORY_LABEL` (default in this overlay is
-   `nvidia.com/gpu.memory`) on **every GPU ResourceFlavor and its nodes**.
-   Use the same integer MiB value for both, based on the smallest GPU on the
-   node. The scheduler requires at least the estimated memory on each device.
-   Kueue can ignore an affinity key missing from a flavor and reserve quota
-   for a pool where Kubernetes cannot bind the pod. Order flavors from
-   smallest to largest to prefer a tight fit when quota is available.
-   Only clear this setting if every GPU can satisfy every supported request.
-   Standard GKE device-plugin pools do not publish `nvidia.com/gpu.memory` by
-   default (unlike clusters running NVIDIA GPU Feature Discovery), so add that
-   label to both each `ResourceFlavor` and its nodes, or clear this setting on
-   a homogeneous pool. Plugin mode intentionally skips reading live GPU nodes
-   and static accelerator-name tables so queued jobs work with scale-from-zero.
-   Outside this overlay, set the label explicitly to enable the check.
+4. Keep `OPEN_RL_GPU_ALLOCATOR=device-plugin` (the default outside this
+   overlay is `dra`). The extended resource defaults to `nvidia.com/gpu`; set
+   the optional `OPEN_RL_GPU_RESOURCE` override only if your device plugin
+   advertises a different resource name covered by the `ClusterQueue`. Queued
+   GPU pods need no `openrl.io/*` node labels.
+5. For queues with multiple GPU sizes, uncomment and set
+   `OPEN_RL_GPU_MEMORY_LABEL` (for example `nvidia.com/gpu.memory`) and publish
+   that label on **every GPU ResourceFlavor and its nodes** using the same
+   integer MiB value, based on the smallest GPU on the node. It is commented
+   out by default in this overlay so standard GKE GPU pools (without NVIDIA GPU
+   Feature Discovery) and homogeneous queues schedule without extra flavor
+   labels. When enabled, the scheduler requires at least the estimated memory
+   on each device; Kueue can ignore an affinity key missing from a flavor and
+   reserve quota for a pool where Kubernetes cannot bind the pod. Order flavors
+   from smallest to largest to prefer a tight fit when quota is available. Note
+   that `estimator.py` rounds `accelerator.memory` up to whole `Gi`, while GPU
+   Feature Discovery reports usable MiB slightly below marketing GiB (for
+   example L4 `23034`, H100 `81559`, and H200 `143771`), so an estimate at the
+   boundary (such as `80Gi`, which requires `> 81919`) skips an H100 labeled
+   `81559`. Plugin mode skips reading live GPU nodes and static
+   accelerator-name tables so queued jobs work with scale-from-zero.
 6. Render with `kubectl kustomize k8s/deploy/kueue` and deploy with
    `kubectl apply --server-side -k k8s/deploy/kueue`. The overlay includes
    shared OpenRL CRDs, a read-only node `ClusterRole`, and a per-namespace
-   `ClusterRoleBinding`. Keep the shared CRDs and `ClusterRole` when removing
-   one installation.
+   `ClusterRoleBinding`. Every installation re-applies those CRDs, so keep
+   versions aligned and do not apply an older overlay into a second namespace.
+   Do not run `kubectl delete -k k8s/deploy/kueue` when multiple installations
+   share a cluster, because it deletes the shared cluster-scoped CRDs and
+   `ClusterRole`; delete only that installation's namespaced resources and
+   per-namespace `ClusterRoleBinding`. The base overlay sets
+   `OPEN_RL_PLACEMENT_TIMEOUT=0`, so a pod admitted to a flavor it cannot bind
+   stays pending until its `Workload` is deleted unless you set a finite
+   timeout.
 
 ## Quota examples
 
@@ -125,10 +138,15 @@ the team's GPU budget.
 ### Mixed GPU and TPU installations
 
 TPUs need live nodes with `openrl.io/enabled=true` and `openrl.io/kueue=true`.
-Add `google.com/tpu` to a separate quota group. Before choosing a whole TPU
-node, the scheduler counts host memory reserved by pods in every namespace.
-For mixed installations only, grant the shared control-plane service account
-cluster-wide pod listing. Substitute the installation namespace below.
+Move `["cpu", "memory"]` into its own neutral `resourceGroups` entry (sized for
+both GPU and TPU pools, with no GPU-only `nodeLabels`) and place
+`nvidia.com/gpu` and `google.com/tpu` in separate `resourceGroups` entries,
+including on lending queues when borrowing. Otherwise TPU pods draw host memory
+from a GPU flavor and inherit its `nvidia.com/gpu.memory` node selector (see
+[docs/setup/kueue.md](../../docs/setup/kueue.md)). Before choosing a whole TPU
+node, the scheduler counts host memory reserved by pods on each candidate TPU
+node. For mixed installations only, grant the shared control-plane service
+account cluster-wide pod listing. Substitute the installation namespace below.
 
 ```sh
 kubectl create clusterrole openrl-tpu-pod-reader --resource=pods --verb=list
