@@ -3,5 +3,4 @@ kind: Kustomization
 namespace: openrl-system
 resources:
   - ../base
-  - ../dcgm
   - storage.yaml

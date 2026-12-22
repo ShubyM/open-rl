@@ -6,8 +6,6 @@ kind: Kustomization
 #
 # Differences from the GKE deployment:
 #   - local-path PVC instead of an RWX Filestore class
-#   - DCGM/PodMonitoring dropped (GKE-release image, gke-accelerator node
-#     selector, and a Google Managed Prometheus CRD that does not exist here)
 #   - the llm-d snapshot agent reads the driver from the node's own root rather
 #     than COS's /home/kubernetes/bin/nvidia bundle
 #   - images point at locally built tags in the cluster-local registry
@@ -33,34 +31,6 @@ configMapGenerator:
 
 patches:
   - path: pvc-local.yaml
-
-  - target:
-      kind: DaemonSet
-      name: nvidia-dcgm-exporter
-    patch: |
-      $patch: delete
-      apiVersion: apps/v1
-      kind: DaemonSet
-      metadata:
-        name: nvidia-dcgm-exporter
-  - target:
-      kind: ConfigMap
-      name: dcgm-exporter-metrics
-    patch: |
-      $patch: delete
-      apiVersion: v1
-      kind: ConfigMap
-      metadata:
-        name: dcgm-exporter-metrics
-  - target:
-      kind: PodMonitoring
-      name: nvidia-dcgm-exporter-scraper
-    patch: |
-      $patch: delete
-      apiVersion: monitoring.googleapis.com/v1
-      kind: PodMonitoring
-      metadata:
-        name: nvidia-dcgm-exporter-scraper
 
   # The vendored llm-d chart mounts COS's driver bundle,
   # /home/kubernetes/bin/nvidia, and reads its libraries through

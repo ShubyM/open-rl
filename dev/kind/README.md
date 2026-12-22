@@ -148,7 +148,7 @@ models never place here. The formula is pinned by `tests/test_worker_manager.py`
 | Shared storage | RWX Filestore (`enterprise-rwx`) | RWO local-path, single node |
 | GPUs | L4 + H100 | L4 only |
 | `compute-domain.nvidia.com` | present | not installed |
-| DCGM / Managed Prometheus | deployed | omitted |
+| DCGM / Managed Prometheus | optional add-on | not available |
 | Nodes | multi-node, real scheduling spread | one node |
 
 The single node is the biggest semantic difference: cross-node scheduling,

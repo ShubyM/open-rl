@@ -206,10 +206,6 @@ render_manifests() {
         printf '  - target: {kind: ClusterRoleBinding, name: %s}\n    patch: |-\n      - {op: replace, path: /metadata/name, value: %s-%s}\n      - {op: replace, path: /subjects/0/namespace, value: %s}\n' \
           "$crb" "$crb" "$NAMESPACE" "$NAMESPACE"
       done
-      if [[ "$OVERLAY" == "lora" || "$OVERLAY" == "fft" ]]; then
-        printf '  - target: {kind: DaemonSet, name: nvidia-dcgm-exporter}\n    patch: |-\n      $patch: delete\n      apiVersion: apps/v1\n      kind: DaemonSet\n      metadata: {name: nvidia-dcgm-exporter}\n'
-        printf '  - target: {kind: PodMonitoring, name: nvidia-dcgm-exporter-scraper}\n    patch: |-\n      $patch: delete\n      apiVersion: monitoring.googleapis.com/v1\n      kind: PodMonitoring\n      metadata: {name: nvidia-dcgm-exporter-scraper}\n'
-      fi
       if [[ "$OVERLAY" == "fft" && "${SKIP_SNAPSHOT_AGENT:-0}" == "1" ]]; then
         printf '  - target: {kind: DaemonSet, name: snapshot-agent}\n    patch: |-\n      $patch: delete\n      apiVersion: apps/v1\n      kind: DaemonSet\n      metadata: {name: snapshot-agent}\n'
         printf '  - target: {kind: ClusterRoleBinding, name: snapshot-agent}\n    patch: |-\n      $patch: delete\n      apiVersion: rbac.authorization.k8s.io/v1\n      kind: ClusterRoleBinding\n      metadata: {name: snapshot-agent}\n'

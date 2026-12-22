@@ -103,4 +103,5 @@ curl -s http://127.0.0.1:23500/api/v1/openrl/models/<model_id> | jq .summary
 
 For per-GPU assignments and DCGM utilization, use the
 [inspection API](configuration.md#inspection-api) (`/api/v1/inspect/activity`
-and `/api/v1/inspect/query`).
+and `/api/v1/inspect/query`). Utilization needs the optional
+[DCGM exporter](configuration.md#metrics-and-logs-on-gke).

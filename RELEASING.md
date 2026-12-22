@@ -26,6 +26,7 @@ Assets, attached to the GitHub Release:
 | --- | --- |
 | `openrl-lora.yaml` | `k8s/deploy/lora` |
 | `openrl-fft.yaml` | `k8s/deploy/fft` |
+| `openrl-dcgm.yaml` | `k8s/deploy/dcgm`, the optional GPU metrics exporter |
 | `openrl-skill.tar.gz` | `skills/openrl`, the agent skill, stamped with the tag |
 | `checksums.sha256` | the files above |
 

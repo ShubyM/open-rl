@@ -278,9 +278,16 @@ plain `cloud-logging` is the simplest choice when clients run outside the cluste
 
 ### Metrics and logs on GKE
 
-The `lora`, `fft` and `distributed-fft-timeslice` bundles ship an NVIDIA DCGM
-exporter (`k8s/deploy/dcgm`). GKE's managed DCGM exporter skips DRA node pools,
-so without it those nodes report no GPU metrics.
+GPU metrics come from an NVIDIA DCGM exporter, which the release bundles leave
+out because it is a privileged DaemonSet. GKE's managed DCGM exporter skips node
+pools created with `gpu-driver-version=disabled`, as the setup guides do, so
+those nodes report no GPU metrics until you add ours:
+
+```bash
+kubectl apply --server-side -f https://github.com/openrl-dev/openrl/releases/latest/download/openrl-dcgm.yaml
+```
+
+From a checkout, run `kubectl apply --server-side -k k8s/deploy/dcgm`.
 
 The inspection API reads GPU metrics from the Prometheus-compatible endpoint in
 `OPEN_RL_PROMETHEUS_URL`, such as the in-cluster Managed Service for Prometheus
