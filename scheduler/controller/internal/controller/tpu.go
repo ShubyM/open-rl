@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"context"
+	"fmt"
 	"maps"
 	"math"
 	"strconv"
@@ -8,6 +10,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	openrlv1alpha1 "github.com/openrl-dev/openrl/scheduler/controller/api/v1alpha1"
 	"github.com/openrl-dev/openrl/scheduler/controller/internal/placement"
@@ -102,6 +106,72 @@ func tpuTopologyChips(topology string) (int, bool) {
 	return total, true
 }
 
+// placeTPU drives one TPU worker: no claim and no ledger seat, only its pod.
+func (r *WorkloadReconciler) placeTPU(ctx context.Context, worker *openrlv1alpha1.Workload, request placement.Request, fleet *placement.Fleet) (ctrl.Result, error) {
+	scope := &placementScope{worker: worker, request: request, fleet: fleet, podName: workerPodName(worker)}
+	for _, phase := range []placementPhase{
+		r.validatePlacement,
+		r.resolvePlacementPod,
+		r.checkTPULostPod,
+		r.ensureTPUPod,
+		r.reportPlacement,
+	} {
+		outcome, err := phase(ctx, scope)
+		if err != nil || outcome.done {
+			return outcome.result, err
+		}
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *WorkloadReconciler) checkTPULostPod(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
+	if handled, res, err := r.handleLostPod(ctx, scope.worker, scope.pod, scope.podName); handled {
+		return placementPhaseResult{done: true, result: res}, err
+	}
+	return placementPhaseResult{}, nil
+}
+
+// ensureTPUPod creates the worker's pod on the smallest node shape that
+// holds it. kube-scheduler finds a free node of that shape or leaves the pod
+// pending.
+func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
+	if scope.pod != nil {
+		if handled, res, err := r.handleSchedulingGates(ctx, scope.worker, scope.pod, scope.podName); handled {
+			return placementPhaseResult{done: true, result: res}, err
+		}
+		return placementPhaseResult{}, nil
+	}
+	shape := tpuShape(scope.request, scope.fleet)
+	if shape == nil {
+		detail := ""
+		if scope.request.HostRequestBytes > 0 && tpuHasDeviceFit(scope.request, scope.fleet) {
+			detail = fmt.Sprintf("needs %dGi host memory; no TPU node has enough available host memory",
+				placement.CeilGiB(scope.request.HostRequestBytes))
+		}
+		reason := placement.Explain(scope.request, scope.fleet, detail)
+		if r.expired(scope.worker) {
+			return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "Unsatisfiable", reason)
+		}
+		return placementPhaseResult{done: true, result: ctrl.Result{RequeueAfter: r.RetryInterval}}, r.markPending(ctx, scope.worker, reason)
+	}
+	pod, err := r.basePod(scope.worker, scope.podName, nil)
+	if err == nil {
+		attachTPUChips(pod, scope.worker, shape)
+		attachKueueMetadata(pod, scope.worker)
+	}
+	if err := r.submitPod(ctx, scope.worker, scope.podName, pod, err); err != nil {
+		return placementPhaseResult{}, err
+	}
+	return placementPhaseResult{done: true}, r.patchStatus(ctx, scope.worker, func(status *openrlv1alpha1.WorkloadStatus) {
+		status.Phase = openrlv1alpha1.PhasePlacing
+		status.PodName = scope.podName
+		status.Reason = "PodCreated"
+		if scope.worker.Spec.QueueName != "" {
+			setCondition(status, metav1.ConditionFalse, "SchedulingGated", "SchedulingGated: waiting for admission on "+scope.worker.Spec.QueueName)
+		}
+	})
+}
+
 // tpuShape is the smallest TPU node that holds the request's accelerator and
 // host memory, standing for every node of its shape: least memory per chip,
 // then fewest chips. Nil when no node holds it.
@@ -169,11 +239,25 @@ func attachTPUChips(pod *corev1.Pod, worker *openrlv1alpha1.Workload, shape *pla
 	if reqChips <= 0 {
 		reqChips = shape.DeviceCount
 	}
-	c := workerContainer(pod, worker)
-	requestDevices(c, TPUResource, reqChips)
-	if _, hasMemLimit := c.Resources.Limits[corev1.ResourceMemory]; !hasMemLimit {
-		if avail := tpuAvailableHostBytes(shape); avail > 0 && avail >= c.Resources.Requests.Memory().Value() {
-			c.Resources.Limits[corev1.ResourceMemory] = *resource.NewQuantity(avail, resource.BinarySI)
+	chips := *resource.NewQuantity(int64(reqChips), resource.DecimalSI)
+	name := workerContainerName(worker)
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name != name {
+			continue
+		}
+		if c.Resources.Requests == nil {
+			c.Resources.Requests = corev1.ResourceList{}
+		}
+		if c.Resources.Limits == nil {
+			c.Resources.Limits = corev1.ResourceList{}
+		}
+		c.Resources.Requests[TPUResource] = chips
+		c.Resources.Limits[TPUResource] = chips
+		if _, hasMemLimit := c.Resources.Limits[corev1.ResourceMemory]; !hasMemLimit {
+			if avail := tpuAvailableHostBytes(shape); avail > 0 && avail >= c.Resources.Requests.Memory().Value() {
+				c.Resources.Limits[corev1.ResourceMemory] = *resource.NewQuantity(avail, resource.BinarySI)
+			}
 		}
 	}
 }

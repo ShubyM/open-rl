@@ -4,8 +4,6 @@ import os
 from functools import cache
 from typing import TypedDict
 
-from server.accelerators import gpu_plugin_resource
-
 READ_TIMEOUT_SECONDS = 6
 
 
@@ -63,11 +61,9 @@ def gpus(node: dict, slices: list[dict]) -> list[dict]:
   return sorted(found, key=lambda d: d["name"] or "")
 
 
-def gpu_capacity(node: dict, slices: list[dict], gpu_resource: str | None = None) -> int:
+def gpu_capacity(node: dict, slices: list[dict]) -> int:
   """A node using DRA publishes no nvidia.com/gpu capacity; its GPUs are the devices in its NVIDIA ResourceSlices."""
-  if gpu_resource is None:
-    gpu_resource = gpu_plugin_resource() or "nvidia.com/gpu"
-  capacity = int((node["status"].get("capacity") or {}).get(gpu_resource, 0))
+  capacity = int((node["status"].get("capacity") or {}).get("nvidia.com/gpu", 0))
   return max(capacity, len(gpus(node, slices)))
 
 
@@ -101,41 +97,23 @@ async def kubernetes() -> Cluster:
         errors.append(f"{name} read failed: {exc}")
       return None
 
-  plugin_resource = gpu_plugin_resource()
-  plugin = bool(plugin_resource)
-  queued_plugin = plugin and bool(os.getenv("OPEN_RL_KUEUE_QUEUE", "").strip())
-
-  async def resource_slices() -> list[dict] | None:
-    if plugin:
-      return []
-    return await items("resourceslices", custom.list_cluster_custom_object, "resource.k8s.io", "v1", "resourceslices")
-
   pods, nodes, workloads, slices = await asyncio.gather(
     items("pods", core.list_namespaced_pod, ns),
     items("nodes", core.list_node),
     items("workloads", custom.list_namespaced_custom_object, "openrl.io", "v1alpha1", ns, "workloads"),
-    resource_slices(),
+    items("resourceslices", custom.list_cluster_custom_object, "resource.k8s.io", "v1", "resourceslices"),
   )
   result: Cluster = {"available": pods is not None, "pods": [], "nodes": [], "workloads": None if workloads is None else [], "errors": errors}
-  owner_by_pod = {
-    pod_name: (item["spec"].get("ownerID") or "").rstrip("-") or None
-    for item in workloads or []
-    if (pod_name := (item.get("status") or {}).get("podName"))
-  }
   for pod in pods or []:
     labels, statuses = pod["metadata"].get("labels") or {}, pod["status"].get("containerStatuses") or []
-    pod_name = pod["metadata"]["name"]
-    owner = labels.get("timeslice.io/owner") or owner_by_pod.get(pod_name)
-    row = {"name": pod_name, "node": pod["spec"].get("nodeName"), "owner": owner}
+    row = {"name": pod["metadata"]["name"], "node": pod["spec"].get("nodeName"), "owner": labels.get("timeslice.io/owner")}
     result["pods"].append(row | {"problem": problem(pod["status"]), "restarts": sum(cs.get("restartCount") or 0 for cs in statuses)})
   for node in nodes or []:
     labels, status = node["metadata"].get("labels") or {}, node["status"]
     row = {"name": node["metadata"]["name"], "ready": any(c["type"] == "Ready" and c["status"] == "True" for c in status.get("conditions") or [])}
     row.update(accelerator=labels.get("cloud.google.com/gke-accelerator") or labels.get("nvidia.com/gpu.product"))
-    row.update(gpu_capacity=gpu_capacity(node, slices or [], plugin_resource or "nvidia.com/gpu"), gpus=gpus(node, slices or []))
-    # A queued GPU's eligibility is decided by Kueue's ResourceFlavor.
-    enabled = None if queued_plugin and row["gpu_capacity"] else labels.get("openrl.io/enabled") == "true"
-    result["nodes"].append(row | {"openrl_enabled": enabled, "device_plugin": bool(plugin and row["gpu_capacity"])})
+    row.update(gpu_capacity=gpu_capacity(node, slices or []), gpus=gpus(node, slices or []))
+    result["nodes"].append(row | {"openrl_enabled": labels.get("openrl.io/enabled") == "true"})
   for item in workloads or []:
     spec, status = item["spec"], item.get("status") or {}
     deleting = bool(item["metadata"].get("deletionTimestamp"))

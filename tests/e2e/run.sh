@@ -316,8 +316,7 @@ run_tests() {
     if [[ "$accel" == "tpu" ]]; then
       ready_nodes="$(kubectl --context "$CONTEXT" get nodes -l openrl.io/enabled=true -o jsonpath='{range .items[*]}{.status.allocatable.google\.com/tpu}{"\n"}{end}' 2>/dev/null | grep -cE '^[1-9]' || true)"
       [[ "$ready_nodes" -ge 2 ]] || { echo "[e2e] found ${ready_nodes} enrolled TPU node(s) on '${CONTEXT}' (need >=2)" >&2; exit 1; }
-    # Queued device-plugin workers need no OpenRL node labels.
-    elif [[ "${KUEUE_GPU_MODE:-${OPEN_RL_GPU_ALLOCATOR:-dra}}" != "device-plugin" ]]; then
+    else
       ready_nodes="$(kubectl --context "$CONTEXT" get nodes -l openrl.io/enabled=true --no-headers 2>/dev/null | grep -c " Ready " || true)"
       [[ "$ready_nodes" -ge 1 ]] || { echo "[e2e] found 0 Ready nodes labeled openrl.io/enabled=true on '${CONTEXT}'" >&2; exit 1; }
     fi

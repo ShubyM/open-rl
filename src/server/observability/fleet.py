@@ -12,7 +12,7 @@ from server.store import get_state_store
 from server.worker_manager import FAILED, STOPPED, WAITING_FOR_PLACEMENT, owner_id
 
 CACHE_SECONDS, STALE_SECONDS = 5, 60
-HOLDING_FIELDS = ("placed_at", "released_at", "training_kind")
+PLACEMENT_FIELDS = ("name", "role", "node", "pod", "gpu_uuids", "placed_at", "released_at", "training_kind")
 Lifecycle = Literal["ended", "failed", "waiting", "placed", "active"]
 
 
@@ -106,13 +106,6 @@ async def read() -> dict:
   return {"observed_at": observed_at, "errors": errors, "runs": runs, "cluster": view, "placements": placements(cluster["workloads"], metas)}
 
 
-def placement_fields(record: dict, *extra: str) -> dict:
-  fields = ("name", "role", "node", "pod", "gpu_uuids", *extra)
-  if "device_count" in record:  # absent on DRA and historical records
-    fields += ("device_count",)
-  return {field: record[field] for field in fields}
-
-
 def placements(workloads: list[dict] | None, metas: dict[str, str]) -> list[dict]:
   """The Workloads holding GPUs now, each with the runs it serves: those whose runtime is its model ID and whose kind
   matches. A shared runtime serves only its active runs."""
@@ -125,8 +118,10 @@ def placements(workloads: list[dict] | None, metas: dict[str, str]) -> list[dict
       continue  # read reports the unreadable record
     if meta.status == "active" or not meta.shares_runtime():
       served.append((meta.runtime(run_id), "lora" if meta.fine_tuning_type == "lora" else "fft", run_id))
+  fields = ("name", "role", "node", "pod", "gpu_uuids", "placed_at")
   return [
-    placement_fields(w, "placed_at") | {"run_ids": sorted(r for runtime, kind, r in served if (runtime, kind) == (w["model_id"], w["training_kind"]))}
+    {field: w[field] for field in fields}
+    | {"run_ids": sorted(r for runtime, kind, r in served if (runtime, kind) == (w["model_id"], w["training_kind"]))}
     for w in workloads or []
     if w["holds_gpus"]
   ]
@@ -142,7 +137,7 @@ async def read_holdings() -> dict:
   now = time.time()
   history = asyncio.ensure_future(asyncio.wait_for(read_history(), READ_TIMEOUT_SECONDS))
   cluster = await kubernetes()
-  live = [placement_fields(w, *HOLDING_FIELDS) | {"runtime": w["model_id"]} for w in cluster["workloads"] or [] if w["holds_gpus"]]
+  live = [{f: w[f] for f in PLACEMENT_FIELDS} | {"runtime": w["model_id"]} for w in cluster["workloads"] or [] if w["holds_gpus"]]
   try:
     runs, released, workers, errors = await history
   except Exception as exc:
@@ -166,12 +161,11 @@ async def read_history() -> tuple[list[dict], list[dict], list[dict], list[str]]
     except Exception:
       continue  # the inventory reports it
     kind = "lora" if meta.fine_tuning_type == "lora" else "fft"
-    run = {"run_id": run_id, "runtime": meta.runtime(run_id), "kind": kind, "shared_runtime": meta.shares_runtime()}
-    runs.append(run | {"created_at": meta.created_at, "completed_at": meta.completed_at})
+    runs.append({"run_id": run_id, "runtime": meta.runtime(run_id), "kind": kind, "created_at": meta.created_at, "completed_at": meta.completed_at})
   runtimes = sorted({r["runtime"] for r in runs})
   for runtime, records in zip(runtimes, await asyncio.gather(*(store.recent(f"open_rl:placements:{r}") for r in runtimes))):
     try:
-      released += [placement_fields(record, *HOLDING_FIELDS) | {"runtime": runtime} for record in map(json.loads, records)]
+      released += [{f: record[f] for f in PLACEMENT_FIELDS} | {"runtime": runtime} for record in map(json.loads, records)]
     except (ValueError, KeyError) as exc:
       errors.append(f"placement history of {runtime} unreadable: {exc!r}")
   return runs, released, workers, errors
@@ -187,16 +181,13 @@ def lanes(held: dict, low: float, high: float, run_id: str | None = None, node_i
     start, end = p["placed_at"], p["released_at"] or now
     if start >= high or end <= low:
       continue
-    fresh = placement_fields(p) | {"run_ids": set(), "ended": True}
+    fresh = {k: p[k] for k in ("name", "role", "node", "pod", "gpu_uuids")} | {"run_ids": set(), "ended": True}
     fresh |= {"intervals": [], "turns": [], "waits": []}
     lane = found.setdefault((p["name"], p["node"], tuple(p["gpu_uuids"])), fresh)
     lane["run_ids"].update(
       r["run_id"]
       for r in held["runs"]
-      if (r["runtime"], r["kind"]) == (p["runtime"], p["training_kind"])
-      and r["created_at"] <= end
-      # A dedicated sampler can reopen this run's saved weights after training ends.
-      and ((r["completed_at"] or now) >= start or (p["role"] == "sampler" and not r["shared_runtime"]))
+      if (r["runtime"], r["kind"]) == (p["runtime"], p["training_kind"]) and r["created_at"] <= end and (r["completed_at"] or now) >= start
     )
     lane["intervals"].append([max(low, start), min(high, end)])
     # Pod names repeat across a Workload's placements; a process ran inside the placement it heartbeat during.
@@ -214,9 +205,9 @@ def lanes(held: dict, low: float, high: float, run_id: str | None = None, node_i
   return [lane for lane in result if (not run_id or run_id in lane["run_ids"]) and (not node_id or lane["node"] == node_id)]
 
 
-async def active_runs(lanes: list[dict]) -> None:
+async def active_runs(lanes: list[dict], low: float, high: float) -> None:
   """Fill each lane's `active`: for each run it serves, when that run had work on this lane's worker, from the run's op
-  records clipped to the lane's intervals. A trainer op names the pod that ran it, so a shared trainer's lane shows its runs
+  records clipped to the window. A trainer op names the pod that ran it, so a shared trainer's lane shows its runs
   taking turns. A sample group names the process that recorded it, which for a routed pool is the dispatcher, so a
   sampler lane takes its runs' sample groups as they are; a pool with several replicas shows them on each."""
   store, limit = get_state_store(), asyncio.Semaphore(16)
@@ -232,13 +223,8 @@ async def active_runs(lanes: list[dict]) -> None:
     for run in lane["run_ids"]:
       ops, samples = records[run]
       mine = [r for r in ops if r.get("pod") == lane["pod"]] if lane["role"] == "trainer" else samples
-      spans = [
-        [start, end]
-        for r in mine
-        if r.get("started_at") is not None
-        for lo, hi in lane["intervals"]
-        if (start := max(lo, r["started_at"])) < (end := min(hi, r["at"]))
-      ]
+      inside = [r for r in mine if r.get("started_at") is not None and r["started_at"] < high and r["at"] > low]
+      spans = [[max(low, r["started_at"]), min(high, r["at"])] for r in inside]
       if spans:
         lane["active"][run] = merge(spans)
 

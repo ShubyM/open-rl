@@ -297,17 +297,19 @@ func TestTPUShapeChecksHostMemoryFitAndPreservesQueueing(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 
-	// Another team's TPU pod holding 40Gi on v5e must NOT prevent a 40Gi worker
-	// from selecting v5e and queueing in kube-scheduler.
-	busyTPUPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "their-trainer", Namespace: "team-b"},
+	// Busy managed TPU worker pod holding 40Gi on v5e must NOT prevent a second
+	// 40Gi worker from selecting v5e and queueing in kube-scheduler.
+	busyWorkerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "orw-existing",
+			Namespace: testNamespace,
+			Labels:    map[string]string{LabelWorker: "existing", LabelRole: string(openrlv1alpha1.RoleTrainer)},
+		},
 		Spec: corev1.PodSpec{
 			NodeName: "tpu-v5e",
 			Containers: []corev1.Container{{
-				Name: "worker",
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-					corev1.ResourceMemory: resource.MustParse("40Gi"), TPUResource: resource.MustParse("1"),
-				}},
+				Name:      "worker",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("40Gi")}},
 			}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
@@ -333,7 +335,7 @@ func TestTPUShapeChecksHostMemoryFitAndPreservesQueueing(t *testing.T) {
 		corev1.ResourceMemory: resource.MustParse("300Gi"),
 	}
 
-	r := newReconciler(t, v5e, v6e, daemon, busyTPUPod, bigHost, queued, overDaemon, tooBigHost)
+	r := newReconciler(t, v5e, v6e, daemon, busyWorkerPod, bigHost, queued, overDaemon, tooBigHost)
 	for _, name := range []string{"big-host", "queued", "over-daemon", "too-big-host"} {
 		runReconcile(t, r, name)
 	}

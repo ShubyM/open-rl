@@ -202,11 +202,11 @@ except tinker.RequestFailedError:
   tc = sc.create_training_client_from_state_with_optimizer(ckpt, user_metadata=meta).result()
 ```
 
-## 6. GPU Attachment (DRA and Device Plugin)
+## 6. GPU Attachment (DRA Today, Device Plugin Next)
 
-The queues, gang admission, and preemption flow above stay the same across GPU allocators because Kueue tracks quota under nvidia.com/gpu. The default DRA deployment (`OPEN_RL_GPU_ALLOCATOR=dra`) uses ResourceClaimTemplate for gpu.nvidia.com, so team pods sharing the same pool need a matching ResourceClaimTemplate and an explicit nvidia.com/gpu NoSchedule toleration on GKE (OpenRL worker pods already include it).
+The queues, gang admission, and preemption flow above stay the same across GPU allocators because Kueue tracks quota under nvidia.com/gpu. Today OpenRL workers use DRA, so team pods sharing the same pool need a matching ResourceClaimTemplate for gpu.nvidia.com, plus an explicit nvidia.com/gpu NoSchedule toleration on GKE (OpenRL worker pods already include it).
 
-For clusters using a Kubernetes GPU device plugin without DRA, deploy with `OPEN_RL_GPU_ALLOCATOR=device-plugin` (and optional `OPEN_RL_GPU_RESOURCE`, defaulting to `nvidia.com/gpu`) via [k8s/deploy/kueue/README.md](../../k8s/deploy/kueue/README.md). Drop `deviceClassMappings` from Step 1, skip `ResourceClaimTemplate`, and request `nvidia.com/gpu` directly in container resource limits. If the GPU pool carries a taint of its own, let the ResourceFlavor supply the toleration as shown in [Tainted GPU pools](../../k8s/deploy/kueue/README.md#tainted-gpu-pools).
+Once NVIDIA device-plugin support lands in OpenRL, drop deviceClassMappings from Step 1, skip ResourceClaimTemplate and the extra GKE toleration, and request nvidia.com/gpu directly in container resource limits.
 
 ## 7. Verify
 
@@ -220,7 +220,5 @@ kubectl -n openrl-system get workloads.kueue.x-k8s.io
 Queued pods waiting for quota show Pending with reason SchedulingGated until Kueue admits the full gang. To run the full team-a / team-b borrowing, reclaim, and optimizer-resume scenario against a 4-GPU cluster configured as above, run the opt-in E2E test:
 
 ```bash
-./tests/e2e/run.sh test --namespace openrl-system -- tests/e2e/test_kueue.py -v
+./tests/e2e/run.sh test -- tests/e2e/test_kueue.py -v
 ```
-
-On a device-plugin cluster, set `OPEN_RL_GPU_ALLOCATOR=device-plugin` in front of that command. The runner then skips the `openrl.io/enabled` node check, and the test's team jobs request `nvidia.com/gpu`.

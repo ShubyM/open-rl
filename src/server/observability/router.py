@@ -68,7 +68,7 @@ async def activity(since: Bound = None, until: Bound = None, run_id: str | None 
   held = await fleet.holdings()
   low, high = epoch(since), epoch(until)
   lanes = fleet.lanes(held, low, high, run_id, node_id)
-  await fleet.active_runs(lanes)
+  await fleet.active_runs(lanes, low, high)
   return {"since": since, "until": until, "errors": held["errors"], "lanes": lanes}
 
 
@@ -89,11 +89,8 @@ async def query(
   if not os.getenv("OPEN_RL_PROMETHEUS_URL"):
     return {**result, "available": False, "error": "No metrics source configured. Set OPEN_RL_PROMETHEUS_URL."}
   low, high = epoch(since), epoch(until)
-  lanes = fleet.lanes(await fleet.holdings(), low, high, run_id, node_id)
-  gpus = sorted({uuid for lane in lanes for uuid in lane["gpu_uuids"]})
+  gpus = sorted({uuid for lane in fleet.lanes(await fleet.holdings(), low, high, run_id, node_id) for uuid in lane["gpu_uuids"]})
   if not gpus:
-    if any(lane.get("device_count") for lane in lanes):
-      return {**result, "available": True, "error": "Device plugin placements have no GPU UUIDs for DCGM metrics"}
     return {**result, "available": True, "error": "No GPUs held by this run or node in this window"}
   try:
     return {**result, **await metrics.query(name, gpus, low, high, points), "available": True}

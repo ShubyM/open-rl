@@ -50,7 +50,4 @@ COPY --link src src
 
 ENV PYTHONPATH=/app/src \
     PATH="/app/automodel/.venv/bin:$PATH" \
-    # GKE's device plugin mounts libcuda.so under /usr/local/nvidia outside the
-    # base image's default LD_LIBRARY_PATH (matching src/server/Dockerfile).
-    LD_LIBRARY_PATH="/usr/local/nvidia/lib64:/usr/local/nvidia/lib:$LD_LIBRARY_PATH" \
     OPEN_RL_TRAINER_BACKEND=automodel

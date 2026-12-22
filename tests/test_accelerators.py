@@ -1,32 +1,7 @@
-import os
 import unittest
-from unittest.mock import patch
 
-from server.accelerators import check_supported, gpu_plugin_resource, parse_accelerator, pod_spec
+from server.accelerators import check_supported, parse_accelerator, pod_spec
 from server.model_metadata import TrainingModelMetadata
-
-
-class GpuPluginResourceTest(unittest.TestCase):
-  def test_gpu_plugin_resource(self) -> None:
-    for env, want in (
-      ({}, ""),
-      ({"OPEN_RL_GPU_ALLOCATOR": "device-plugin"}, "nvidia.com/gpu"),
-      ({"OPEN_RL_GPU_ALLOCATOR": "DEVICE-PLUGIN", "OPEN_RL_GPU_RESOURCE": "example.com/gpu"}, "example.com/gpu"),
-    ):
-      with patch.dict(os.environ, env, clear=True):
-        self.assertEqual(gpu_plugin_resource(), want)
-    for env in (
-      {"OPEN_RL_GPU_RESOURCE": "nvidia.com/gpu"},
-      {"OPEN_RL_GPU_ALLOCATOR": "bogus"},
-      {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "gpu"},
-      {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "foo.k8s.io/gpu"},
-      {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "Example.com/gpu"},
-      {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "example.com/a/b"},
-      {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "example.com/gpu-"},
-      {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": "example.com/" + "g" * 64},
-    ):
-      with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError):
-        gpu_plugin_resource()
 
 
 class ParseAcceleratorTest(unittest.TestCase):
@@ -93,11 +68,6 @@ class CheckSupportedTest(unittest.TestCase):
 
 
 class PodSpecTest(unittest.TestCase):
-  def test_gpu_toleration_follows_the_plugin_resource(self) -> None:
-    for resource, key in (("example.com/gpu", "example.com/gpu"), ("nvidia.com/mig-1g.5gb", "nvidia.com/gpu")):
-      with patch.dict(os.environ, {"OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_GPU_RESOURCE": resource}):
-        self.assertEqual(pod_spec("gpu", "trainer").toleration_key, key)
-
   def test_gpu_workers_keep_todays_pod(self) -> None:
     for role in ("trainer", "sampler"):
       with self.subTest(role=role):

@@ -41,14 +41,6 @@ metadata) fails with HTTP 400 rather than using the higher-precedence layer.
 client = tinker.ServiceClient(base_url=..., user_metadata={"openrl.fine_tuning_type": "full"})
 ```
 
-On servers using a GPU device plugin, full fine-tuning defaults to dedicated devices
-when at least one role uses GPU. Leave `openrl.exclusive` and `openrl.fft_cpu_offload`
-unset for those jobs; the server rejects `openrl.exclusive=false` and
-`openrl.fft_cpu_offload=true`. Single-device TPU-only full fine-tuning still requires
-explicit `openrl.exclusive=true`. LoRA jobs can still share a runtime. Evaluating a
-saved FFT model uses the current server's allocation policy even if training used a
-shared GPU.
-
 Common areas in `OpenRLSettings` (check the live schema for exact names, bounds, and enums):
 fine-tuning mode and FFT controls (`fine_tuning_type`, `weight_sync`, `fft_seed`, `fft_cpu_offload`),
 precision (`sampler_dtype`, `master_dtype`), accelerator selection (`trainer_accel_prefs`,

@@ -10,7 +10,7 @@ an image pull (the worker image is several GiB) and a model download.
 |---|---|---|
 | `create_lora_training_client` (LoRA, default) | one trainer for the base model, Workload `lora-<base>-<hash>-0-trainer` | every other LoRA job on the same base model; each job is one adapter in it |
 | first `sample` or `save_weights_and_get_sampling_client`, or already at `create_lora_training_client` with `openrl.recipe=rl` | one sampler, `lora-<base>-<hash>-0-sampler` (plus `-1`, `-2`... up to the largest `openrl.sampler_replicas` any job asked for), behind a CPU dispatcher pod | same |
-| `create_lora_training_client` with `openrl.fine_tuning_type=full`, `openrl.exclusive=true`, `openrl.trainer_device_count>1`, `openrl.sampler_device_count>1`, or `openrl.trainer_backend=torchtitan` | a trainer of its own, `fft-<model_id>-trainer` (or `lora-<model_id>-0-trainer` when exclusive LoRA), and later a dedicated sampler | separate processes. Only nonexclusive DRA full fine-tuning workers take turns on a GPU |
+| `create_lora_training_client` with `openrl.fine_tuning_type=full`, `openrl.exclusive=true`, `openrl.trainer_device_count>1`, `openrl.sampler_device_count>1`, or `openrl.trainer_backend=torchtitan` | a trainer of its own, `fft-<model_id>-trainer` (or `lora-<model_id>-0-trainer` when exclusive LoRA), and later a dedicated sampler | nothing; full fine-tuning workers take turns on a GPU with other jobs' workers unless exclusive |
 
 The workers that serve one job appear together in the job's model view,
 `GET /api/v1/openrl/models/{model_id}`.
@@ -125,7 +125,7 @@ What changes when you choose Automodel:
 
 - LoRA jobs on one base model take turns in one trainer, so a step takes longer when several
   run at once; their sampling overlaps with training.
-- Each full fine-tuning job gets a trainer. With DRA, shared jobs park state in
-  host memory between turns. Device-plugin jobs wait for a dedicated GPU.
+- Full fine-tuning jobs each get a trainer; on the FFT release they time-slice a GPU, parking
+  state in host memory between turns, so concurrent FFT jobs slow each other down.
 - A sampler that is still loading a model is `starting` with a `detail` that ends in
   `loading the model`; requests queue until it is `ready`.

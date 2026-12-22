@@ -188,13 +188,11 @@ func (r *WorkloadReconciler) deleteClaim(ctx context.Context, claimName string) 
 
 // seatedClaims lists every claim whose ledger seats this workload name. It
 // reads ledgers rather than the fleet, so seats whose claim is already gone
-// are included. Steady-state DRA repair passes the cached client (which can
-// miss a seat but never invent one, and release re-reads consistently);
-// teardown passes fleetReader so a switch to plugin mode still releases seats
-// without a ClaimLedger watch.
-func (r *WorkloadReconciler) seatedClaims(ctx context.Context, reader client.Reader, workloadName string) ([]string, error) {
+// are included. It reads from the cache, which can miss a seat but never
+// invent one, and the release re-reads consistently.
+func (r *WorkloadReconciler) seatedClaims(ctx context.Context, workloadName string) ([]string, error) {
 	var ledgers openrlv1alpha1.ClaimLedgerList
-	if err := reader.List(ctx, &ledgers, client.InNamespace(r.Namespace), client.MatchingLabels{LabelManaged: "true"}); err != nil {
+	if err := r.List(ctx, &ledgers, client.InNamespace(r.Namespace), client.MatchingLabels{LabelManaged: "true"}); err != nil {
 		return nil, fmt.Errorf("list claim ledgers: %w", err)
 	}
 	var claims []string
