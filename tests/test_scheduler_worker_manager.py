@@ -890,6 +890,22 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertNotIn("queueName", fft["spec"])
     self.assertNotIn("podGroup", fft["spec"])
 
+  def test_plugin_fft_eval_queues_bare_models_and_weights_from_shared_dra_jobs(self) -> None:
+    saved = {"base_model": "Qwen/Qwen3-4B", "fine_tuning_type": "full", "recipe": "rl", "exclusive": False, "status": "completed"}
+    s = self.store_with("old-job", saved)
+    env = {"OPEN_RL_ENABLE_FFT": "true", "OPEN_RL_GPU_ALLOCATOR": "device-plugin", "OPEN_RL_KUEUE_QUEUE": "openrl-lq"}
+    with patch.dict(os.environ, env), patch("server.worker_manager.get_state_store", return_value=s):
+      self.manager.ensure(saved["base_model"], "sampler")
+      self.manager.ensure("old-job", "sampler")
+    self.assertEqual(len(self.api.created), 2)
+    for sampler in self.api.created:
+      spec = sampler["spec"]
+      self.assertTrue(spec["exclusive"])
+      self.assertEqual(spec["queueName"], "openrl-lq")
+      self.assertNotIn("podGroup", spec)
+      self.assertIn({"name": "OPEN_RL_TIME_SLICING", "value": "off"}, spec["template"]["spec"]["containers"][0]["env"])
+    self.assertEqual(json.loads(s.get_value_sync("open_rl:model_meta:old-job")), saved)
+
   def test_completed_rl_model_sampler_omits_pod_group(self) -> None:
     meta = {
       "base_model": "Qwen/Qwen2.5-0.5B",

@@ -727,7 +727,7 @@ def age_seconds(timestamp: str | None, now: float) -> float | None:
 def placement_of(workload: dict[str, Any]) -> dict[str, Any]:
   """Where a Workload runs and the GPUs it holds, as the scheduler stamps them on its status."""
   meta, spec, status = workload["metadata"], workload["spec"], workload.get("status") or {}
-  return {
+  placement = {
     "name": meta["name"],
     "role": spec.get("role"),
     "node": status.get("nodeName"),
@@ -737,6 +737,10 @@ def placement_of(workload: dict[str, Any]) -> dict[str, Any]:
     "released_at": epoch_seconds(status.get("releasedAt")),
     "deleting": bool(meta.get("deletionTimestamp")),
   }
+  # Plugin GPUs are dedicated. DRA placements can share a GPU and must be counted by UUID.
+  if status.get("deviceCount") and not status.get("claimName") and spec.get("accelerator", {}).get("type") != "TPU":
+    placement["device_count"] = status["deviceCount"]
+  return placement
 
 
 def holds_gpus(placement: dict[str, Any]) -> bool:

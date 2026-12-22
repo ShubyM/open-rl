@@ -62,7 +62,7 @@ export function adaptLanes(lanes = [], runs = [], runId = null) {
       runtime_id: lane.name,
       label: laneLabel(lane, byId, runId),
       devices,
-      device_count: devices.length,
+      device_count: lane.device_count ?? devices.length,
       start: held.length ? Math.min(...held.map(([a]) => a)) : 0,
       end: held.length ? Math.max(...held.map(([, b]) => b)) : 0,
       intervals,
@@ -123,8 +123,11 @@ export const opLabel = (name) => name.replace(/_/g, " ");
 export function claimLabel(node, placements, live) {
   if (live && !node.ready) return "Offline";
   if (!node.gpu_capacity) return "CPU";
+  if (placements.length && placements.every((p) => !p.devices.length && p.device_count > 0)) {
+    return `${placements.reduce((total, p) => total + p.device_count, 0)}/${node.gpu_capacity} claimed`;
+  }
   if (node.openrl_enabled === false) return "Not enabled";
-  if (!placements.every((p) => p.devices.length === p.device_count && p.devices.every((id) => node.devices.some((d) => d.id === id)))) return "— claimed";
+  if (!placements.every((p) => p.devices.length && p.devices.length === p.device_count && p.devices.every((id) => node.devices.some((d) => d.id === id)))) return "— claimed";
   return `${new Set(placements.flatMap((p) => p.devices)).size}/${node.gpu_capacity} claimed`;
 }
 

@@ -4,13 +4,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -40,6 +43,8 @@ const podClaimName = "gpu"
 // admission. retriable-in-group="false" tells Kueue to release the PodGroup
 // finalizer and finish the Workload automatically once pods terminate.
 const (
+	kueueKeyPrefix              = "kueue.x-k8s.io/"
+	kueueAdmissionGate          = "kueue.x-k8s.io/admission"
 	kueueQueueLabel             = "kueue.x-k8s.io/queue-name"
 	kueuePodGroupLabel          = "kueue.x-k8s.io/pod-group-name"
 	kueuePodGroupTotalCountAnno = "kueue.x-k8s.io/pod-group-total-count"
@@ -188,24 +193,30 @@ func validateTemplate(worker *openrlv1alpha1.Workload) error {
 		return fmt.Errorf("template references resource claims; the claim is placement's")
 	}
 
-	found := false
 	workerName := workerContainerName(worker)
-	for i := range spec.Containers {
-		c := &spec.Containers[i]
-		if c.Name == workerName {
-			found = true
-		}
+	if workerIndex(spec.Containers, workerName) < 0 {
+		return fmt.Errorf("template has no container named %q (spec.workerContainerName)", workerName)
+	}
+	if err := validateContainers(spec.Containers); err != nil {
+		return err
+	}
+	return validateContainers(spec.InitContainers)
+}
+
+func validateContainers(containers []corev1.Container) error {
+	for i := range containers {
+		c := &containers[i]
 		if len(c.Resources.Claims) > 0 {
 			return fmt.Errorf("container %s references resource claims; the claim is placement's", c.Name)
 		}
 		for name := range c.Resources.Requests {
 			if strings.Contains(string(name), "/") {
-				return fmt.Errorf("container %s requests extended resource %s; accelerators come from the claim", c.Name, name)
+				return fmt.Errorf("container %s requests extended resource %s; accelerators are set by the scheduler", c.Name, name)
 			}
 		}
 		for name := range c.Resources.Limits {
 			if strings.Contains(string(name), "/") {
-				return fmt.Errorf("container %s limits extended resource %s; accelerators come from the claim", c.Name, name)
+				return fmt.Errorf("container %s limits extended resource %s; accelerators are set by the scheduler", c.Name, name)
 			}
 		}
 		for _, env := range c.Env {
@@ -214,36 +225,24 @@ func validateTemplate(worker *openrlv1alpha1.Workload) error {
 			}
 		}
 	}
-	if !found {
-		return fmt.Errorf("template has no container named %q (spec.workerContainerName)", workerName)
-	}
 	return nil
 }
 
-// renderPod builds the worker pod: the spec's inline template for everything
-// knowable before placement, the controller's stamps for everything
-// placement decided. The template was already validated at the top of
-// place(), the only path here.
-func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, useTemplate bool, prefs []placement.NodePreference) (*corev1.Pod, error) {
-	pod, err := r.basePod(worker, podName, prefs)
-	if err != nil {
-		return nil, err
-	}
-	if useTemplate {
-		attachClaimTemplate(pod, worker, claimName)
-		delete(pod.Labels, LabelClaim)
-		attachKueueMetadata(pod, worker)
-	} else {
-		attachClaim(pod, worker, claimName)
-		attachTimeSliceGroup(pod, worker, claimName)
-		pod.Labels[LabelClaim] = claimName
-	}
-	return pod, nil
+func workerIndex(containers []corev1.Container, name string) int {
+	return slices.IndexFunc(containers, func(c corev1.Container) bool { return c.Name == name })
 }
 
-// basePod is the worker pod before it is given an accelerator: the inline
-// template, the identity labels, the node affinity and the owner reference.
-func (r *WorkloadReconciler) basePod(worker *openrlv1alpha1.Workload, podName string, prefs []placement.NodePreference) (*corev1.Pod, error) {
+// workerContainer relies on validateTemplate having verified the worker exists.
+func workerContainer(pod *corev1.Pod, worker *openrlv1alpha1.Workload) *corev1.Container {
+	return &pod.Spec.Containers[workerIndex(pod.Spec.Containers, workerContainerName(worker))]
+}
+
+func (r *WorkloadReconciler) pluginGPU(worker *openrlv1alpha1.Workload) bool {
+	return r.GPUResource != "" && acceleratorType(worker) == openrlv1alpha1.AcceleratorTypeGPU
+}
+
+// basePod applies identity and scheduling policy before attaching devices.
+func (r *WorkloadReconciler) basePod(worker *openrlv1alpha1.Workload, podName string) (*corev1.Pod, error) {
 	template := worker.Spec.Template.DeepCopy()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -257,60 +256,90 @@ func (r *WorkloadReconciler) basePod(worker *openrlv1alpha1.Workload, podName st
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
 	}
-	if worker.Spec.PriorityClassName != "" {
-		pod.Spec.PriorityClassName = worker.Spec.PriorityClassName
-	}
+	// Priority comes only from the Workload spec, never from its template.
+	pod.Spec.PriorityClassName, pod.Spec.Priority = worker.Spec.PriorityClassName, nil
 
 	pod.Labels["app"] = "open-rl-" + string(worker.Spec.Role) + "-worker"
 	// Label values cap at 63 characters and forbid dots; names do neither.
 	// Labels carry sanitized identities, env vars carry the full ones.
 	pod.Labels[LabelWorker] = sanitizeLabel(worker.Name)
 	pod.Labels[LabelRole] = string(worker.Spec.Role)
-
-	// Constraining the pod is what constrains where its claim can land.
-	// Two ORed terms, because a node selector cannot say "or unlabeled":
-	// the documented default is that a node naming no role labels takes both.
-	// Pool isolation is symmetric: queued workloads require openrl.io/kueue=true,
-	// while non-queued workloads (including shared FFT) exclude it.
-	kueueReq := corev1.NodeSelectorRequirement{
-		Key:      NodeLabelKueue,
-		Operator: corev1.NodeSelectorOpNotIn,
-		Values:   []string{"true"},
-	}
-	if worker.Spec.QueueName != "" {
-		kueueReq.Operator = corev1.NodeSelectorOpIn
-	}
-	roleMatched := []corev1.NodeSelectorRequirement{
-		{Key: NodeLabelEnabled, Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
-		{Key: nodeRoleLabel[worker.Spec.Role], Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
-		kueueReq,
-	}
-	unlabeledRole := []corev1.NodeSelectorRequirement{
-		{Key: NodeLabelEnabled, Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
-		{Key: NodeLabelTrainer, Operator: corev1.NodeSelectorOpDoesNotExist},
-		{Key: NodeLabelSampler, Operator: corev1.NodeSelectorOpDoesNotExist},
-		kueueReq,
-	}
-	pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
-		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
-			NodeSelectorTerms: []corev1.NodeSelectorTerm{
-				{MatchExpressions: roleMatched},
-				{MatchExpressions: unlabeledRole},
-			},
-		},
-		// The tiers order device sizes inside the claim, but firstAvailable
-		// only ranks alternatives within one node's inventory; the node
-		// choice itself is kube-scheduler's, and its scoring is size-blind.
-		// These weights carry the same order across nodes. Preferences never
-		// gate: a full or vanished node just scores zero. matchFields
-		// requires exactly one value, hence one term per node.
-		PreferredDuringSchedulingIgnoredDuringExecution: preferredTerms(prefs),
-	}}
+	delete(pod.Labels, LabelClaim)
+	r.attachKueueMetadata(pod, worker)
+	pod.Spec.Affinity = r.workerAffinity(worker)
 
 	if err := controllerutil.SetControllerReference(worker, pod, r.Scheme()); err != nil {
 		return nil, fmt.Errorf("set owner of pod %s: %w", podName, err)
 	}
 	return pod, nil
+}
+
+// Device-plugin resources are indivisible. Set both fields explicitly so
+// Kueue and kube-scheduler see the same count before any defaulting.
+func requestDevices(c *corev1.Container, name corev1.ResourceName, count int) {
+	if c.Resources.Requests == nil {
+		c.Resources.Requests = corev1.ResourceList{}
+	}
+	if c.Resources.Limits == nil {
+		c.Resources.Limits = corev1.ResourceList{}
+	}
+	quantity := *resource.NewQuantity(int64(count), resource.DecimalSI)
+	c.Resources.Requests[name] = quantity
+	c.Resources.Limits[name] = quantity
+}
+
+func (r *WorkloadReconciler) workerAffinity(worker *openrlv1alpha1.Workload) *corev1.Affinity {
+	plugin := r.pluginGPU(worker)
+	// Kueue selects the pool for queued plugin GPUs. Other workers require
+	// an enabled node that accepts their role and belongs to the right pool.
+	var terms []corev1.NodeSelectorTerm
+	if !plugin || worker.Spec.QueueName == "" {
+		pool := corev1.NodeSelectorRequirement{Key: NodeLabelKueue, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"true"}}
+		if worker.Spec.QueueName != "" {
+			pool.Operator = corev1.NodeSelectorOpIn
+		}
+		enabled := corev1.NodeSelectorRequirement{Key: NodeLabelEnabled, Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}}
+		terms = []corev1.NodeSelectorTerm{
+			{MatchExpressions: []corev1.NodeSelectorRequirement{
+				enabled,
+				{Key: nodeRoleLabel[worker.Spec.Role], Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}},
+				pool,
+			}},
+			{MatchExpressions: []corev1.NodeSelectorRequirement{
+				enabled,
+				{Key: NodeLabelTrainer, Operator: corev1.NodeSelectorOpDoesNotExist},
+				{Key: NodeLabelSampler, Operator: corev1.NodeSelectorOpDoesNotExist},
+				pool,
+			}},
+		}
+	}
+	if plugin && r.GPUMemoryLabel != "" {
+		// Each multi-GPU request already carries its per-device peak. Gt is
+		// strict, so subtract a byte before rounding down to whole MiB.
+		floor := corev1.NodeSelectorRequirement{
+			Key:      r.GPUMemoryLabel,
+			Operator: corev1.NodeSelectorOpGt,
+			Values:   []string{strconv.FormatInt((worker.Spec.Accelerator.Memory.Value()-1)/(1<<20), 10)},
+		}
+		if len(terms) == 0 {
+			terms = []corev1.NodeSelectorTerm{{}}
+		}
+		for i := range terms {
+			terms[i].MatchExpressions = append(terms[i].MatchExpressions, floor)
+		}
+	}
+	if len(terms) == 0 {
+		return nil
+	}
+	return &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: terms},
+	}}
+}
+
+// DRA's firstAvailable orders devices on one node. Rank nodes in the same order.
+func preferTightFit(pod *corev1.Pod, scope *placementScope) {
+	prefs := placement.PreferTightFit(scope.fleet, scope.request)
+	pod.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = preferredTerms(prefs)
 }
 
 // preferredTerms renders the tight-fit rungs as weighted scheduling terms.
@@ -363,22 +392,24 @@ func attachClaimTemplate(pod *corev1.Pod, worker *openrlv1alpha1.Workload, templ
 }
 
 func attachWorkerContainerClaim(pod *corev1.Pod, worker *openrlv1alpha1.Workload) {
-	name := workerContainerName(worker)
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == name {
-			pod.Spec.Containers[i].Resources.Claims = []corev1.ResourceClaim{{Name: podClaimName}}
-		}
-	}
+	workerContainer(pod, worker).Resources.Claims = []corev1.ResourceClaim{{Name: podClaimName}}
 }
 
-// attachKueueMetadata stamps optional queue and PodGroup metadata onto an
-// exclusive pod.
-func attachKueueMetadata(pod *corev1.Pod, worker *openrlv1alpha1.Workload) {
+// Strip kueue.x-k8s.io/ keys from the template so queue, gang, priority, and
+// prebuilt-workload controls come only from the Workload spec.
+func (r *WorkloadReconciler) attachKueueMetadata(pod *corev1.Pod, worker *openrlv1alpha1.Workload) {
+	isKueueKey := func(k, _ string) bool { return strings.HasPrefix(k, kueueKeyPrefix) }
+	maps.DeleteFunc(pod.Labels, isKueueKey)
+	maps.DeleteFunc(pod.Annotations, isKueueKey)
 	if worker.Spec.QueueName == "" {
 		return
 	}
-	if pod.Labels == nil {
-		pod.Labels = map[string]string{}
+	if r.GPUResource != "" {
+		// If the pod webhook skips this namespace, keep the pod gated.
+		gate := corev1.PodSchedulingGate{Name: kueueAdmissionGate}
+		if !slices.Contains(pod.Spec.SchedulingGates, gate) {
+			pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, gate)
+		}
 	}
 	pod.Labels[kueueQueueLabel] = worker.Spec.QueueName
 	if worker.Spec.PodGroup != "" {
@@ -404,17 +435,10 @@ func attachTimeSliceGroup(pod *corev1.Pod, worker *openrlv1alpha1.Workload, clai
 	pod.Labels[timeSliceGroupLabel] = claimName
 	pod.Labels[timeSliceOwnerLabel] = sanitizeLabel(request.OwnerKey())
 	pod.Labels[timeSliceJobIDLabel] = sanitizeLabel(request.WorkerID)
-	name := workerContainerName(worker)
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == name {
-			setEnv(&pod.Spec.Containers[i], corev1.EnvVar{Name: timeSliceGroupEnv, Value: claimName})
-			// The booking's identity, so the runtime can refuse a pod whose
-			// assignment has been superseded. place() guarantees a live seat
-			// before any pod is created, so these are always set.
-			setEnv(&pod.Spec.Containers[i], corev1.EnvVar{Name: claimLedgerEnv, Value: ledgerNameFor(claimName)})
-			setEnv(&pod.Spec.Containers[i], corev1.EnvVar{Name: assignmentIDEnv, Value: worker.Status.AssignmentID})
-		}
-	}
+	c := workerContainer(pod, worker)
+	setEnv(c, corev1.EnvVar{Name: timeSliceGroupEnv, Value: claimName})
+	setEnv(c, corev1.EnvVar{Name: claimLedgerEnv, Value: ledgerNameFor(claimName)})
+	setEnv(c, corev1.EnvVar{Name: assignmentIDEnv, Value: worker.Status.AssignmentID})
 }
 
 // unschedulableSince is when kube-scheduler first refused the pod, or zero.

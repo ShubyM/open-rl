@@ -24,7 +24,7 @@ def meta(**fields) -> str:
   return TrainingModelMetadata(base_model="Qwen/Qwen3-8B", **fields).model_dump_json()
 
 
-def workload(name: str, model_id: str, kind: str, deleting: bool = False, **status: str) -> dict:
+def workload(name: str, model_id: str, kind: str, deleting: bool = False, **status: str | int | list[str]) -> dict:
   metadata = {"name": name} | ({"deletionTimestamp": "2026-10-29T12:05:00Z"} if deleting else {})
   status = {"phase": "Running", "nodeName": "n1", "podName": f"orw-{name}", "gpuUUIDs": [f"GPU-{name}"]} | status
   return {"metadata": metadata, "spec": {"role": "trainer", "modelID": model_id, "trainingKind": kind}, "status": status}
@@ -130,6 +130,30 @@ class InventoryTest(ApiTest):
 
 
 class ActivityTest(ApiTest):
+  def test_only_a_dedicated_sampler_belongs_to_a_run_after_training_ends(self):
+    placed = "2026-10-28T11:30:00Z"
+    sampler = workload("eval", "fft-1", "fft", placedAt=placed, gpuUUIDs=[], deviceCount=1)
+    shared = workload("shared", "Qwen/Qwen3-8B", "lora", placedAt=placed)
+    sampler["spec"]["role"] = shared["spec"]["role"] = "sampler"
+    self.serve_workloads(sampler, shared, workload("trainer", "fft-1", "fft", placedAt=placed))
+    done = {"status": "completed", "completed_at": T - 3600}
+    records = {"model_meta:fft-1": meta(fine_tuning_type="full", **done), "model_meta:lora-1": meta(**done)}
+    path = "/api/v1/inspect/activity?since=2026-10-28T11:00:00Z&until=2026-10-28T12:00:00Z"
+    (lane,) = self.get(f"{path}&run_id=fft-1", None, **records)["lanes"]
+    self.assertEqual((lane["name"], lane["device_count"]), ("eval", 1))
+    self.assertEqual(self.get(f"{path}&run_id=lora-1", None)["lanes"], [])
+
+  def test_plugin_gpu_count_survives_inventory_and_activity_without_device_ids(self):
+    self.serve_workloads(workload("fft-a", "fft-1", "fft", placedAt="2026-10-28T11:30:00Z", gpuUUIDs=[], deviceCount=2))
+    (placement,) = self.get("/api/v1/inspect/inventory", None)["placements"]
+    window = "since=2026-10-28T11:00:00Z&until=2026-10-28T12:00:00Z"
+    (lane,) = self.get(f"/api/v1/inspect/activity?{window}", None)["lanes"]
+    for row in (placement, lane):
+      self.assertEqual((row["device_count"], row["gpu_uuids"]), (2, []))
+    with mock.patch.dict(os.environ, {"OPEN_RL_PROMETHEUS_URL": "http://prometheus:9090"}):
+      query = self.get(f"/api/v1/inspect/query?name=gpu_util&node_id=n1&{window}", None)
+    self.assertIn("GPU UUIDs", query["error"])
+
   def test_a_workloads_lane_joins_its_live_and_released_placements_clipped_to_the_window(self):
     self.serve_workloads(workload("fft-a", "fft-1", "fft", placedAt="2026-10-28T11:30:00Z"))
     self.released("fft-1", "fft-a", ["GPU-fft-a"], T - 3 * 3600, T - 2 * 3600)
@@ -166,7 +190,16 @@ class ActivityTest(ApiTest):
   def test_a_lane_shows_when_each_run_it_serves_had_work_on_its_worker(self):
     self.released("fft-1", "fft-t", ["GPU-t"], T - 3600, T - 1800)
     sampler = {"name": "fft-s", "role": "sampler", "node": "n1", "pod": "orw-fft-s", "gpu_uuids": ["GPU-s"], "training_kind": "fft"}
-    self.store.push_recent_sync("open_rl:placements:fft-1", [json.dumps(sampler | {"placed_at": T - 3600, "released_at": T - 1800})], 200, 3600)
+    sampler2 = {"name": "fft-s2", "role": "sampler", "node": "n2", "pod": "orw-fft-s2", "gpu_uuids": ["GPU-s2"], "training_kind": "fft"}
+    self.store.push_recent_sync(
+      "open_rl:placements:fft-1",
+      [
+        json.dumps(sampler | {"placed_at": T - 3600, "released_at": T - 1800}),
+        json.dumps(sampler2 | {"placed_at": T - 1200, "released_at": T - 600}),
+      ],
+      200,
+      3600,
+    )
 
     def op(started: float, at: float, pod: str) -> str:
       return json.dumps({"operation": "forward_backward", "status": "succeeded", "started_at": started, "at": at, "role": "trainer", "pod": pod})
@@ -176,13 +209,15 @@ class ActivityTest(ApiTest):
     ops += [op(T - 2600, T - 2500, "orw-elsewhere"), op(T - 3300, T - 3200, "orw-fft-t")]
     self.store.push_recent_sync("open_rl:operations:fft-1", ops, 100, 3600)
     group = json.dumps({"operation": "sample", "started_at": T - 3100, "at": T - 2950, "count": 8, "role": "sampler", "pod": "dispatcher-0"})
-    self.store.push_recent_sync("open_rl:operations:fft-1:samples", [group], 100, 3600)
+    group2 = json.dumps({"operation": "sample", "started_at": T - 1000, "at": T - 900, "count": 4, "role": "sampler", "pod": "dispatcher-0"})
+    self.store.push_recent_sync("open_rl:operations:fft-1:samples", [group, group2], 100, 3600)
     window = "since=2026-10-28T11:10:00Z&until=2026-10-28T12:00:00Z"  # T - 3000 on
     body = self.get(f"/api/v1/inspect/activity?{window}", None, **{"model_meta:fft-1": meta(fine_tuning_type="full", created_at=T - 4000)})
 
     by_name = {lane["name"]: lane for lane in body["lanes"]}
     self.assertEqual(by_name["fft-t"]["active"], {"fft-1": [[T - 3000, T - 2900], [T - 2800, T - 2700]]})
     self.assertEqual(by_name["fft-s"]["active"], {"fft-1": [[T - 3000, T - 2950]]})
+    self.assertEqual(by_name["fft-s2"]["active"], {"fft-1": [[T - 1000, T - 900]]})
 
   def test_live_lanes_come_back_with_an_error_when_redis_fails(self):
     self.serve_workloads(workload("fft-a", "fft-1", "fft", placedAt="2026-10-28T11:30:00Z"))

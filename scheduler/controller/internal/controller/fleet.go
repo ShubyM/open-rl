@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -51,8 +52,8 @@ var nodeRoleLabel = map[openrlv1alpha1.WorkerRole]string{
 
 // readFleet folds ResourceSlices, node labels, claims and ledger seats into
 // one snapshot. Claims and ledgers are read through fleetReader so a seat
-// booked one reconcile ago is visible immediately; nodes, slices and foreign
-// pods come from the informer cache.
+// booked one reconcile ago is visible immediately. The DRA informer cache
+// covers nodes, slices and foreign pods.
 func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, error) {
 	var nodes corev1.NodeList
 	if err := r.List(ctx, &nodes, client.MatchingLabels{NodeLabelEnabled: "true"}); err != nil {
@@ -60,20 +61,37 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 	}
 
 	var slices resourcev1.ResourceSliceList
-	if err := r.List(ctx, &slices); err != nil {
-		return nil, fmt.Errorf("list resourceslices: %w", err)
+	if r.GPUResource == "" {
+		if err := r.List(ctx, &slices); err != nil {
+			return nil, fmt.Errorf("list resourceslices: %w", err)
+		}
 	}
 
 	fleet := placement.NewFleet()
 	fleet.Nodes = r.poolsFrom(ctx, slices.Items, nodes.Items)
+	if r.GPUResource != "" && len(fleet.Nodes) == 0 {
+		return fleet, nil
+	}
 
 	// kube-scheduler admits a pod against allocatable minus every pod already
 	// on the node, not just the ones this controller placed. Reserving the
 	// rest here keeps the host-memory fit honest, so a shared seat is never
 	// booked on a node whose remaining memory kube-scheduler will refuse.
+	// Only TPU shape selection reaches this point in plugin mode. Its
+	// namespace-scoped informer cannot see kube-system reservations. Query
+	// each candidate TPU node with a server-side spec.nodeName filter so a
+	// large shared cluster never transfers every pod.
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods); err != nil {
-		return nil, fmt.Errorf("list pods: %w", err)
+	if r.GPUResource != "" {
+		for name := range fleet.Nodes {
+			var onNode corev1.PodList
+			if err := r.fleetReader().List(ctx, &onNode, client.MatchingFields{"spec.nodeName": name}); err != nil {
+				return nil, fmt.Errorf("list pods on node %s for host memory accounting: %w", name, err)
+			}
+			pods.Items = append(pods.Items, onNode.Items...)
+		}
+	} else if err := r.Client.List(ctx, &pods); err != nil {
+		return nil, fmt.Errorf("list pods across namespaces for host memory accounting: %w", err)
 	}
 	for node, reserved := range foreignHostBytes(pods.Items, r.Namespace, fleet.Nodes) {
 		if pool, ok := fleet.Nodes[node]; ok {
@@ -81,6 +99,9 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 		}
 	}
 
+	if r.GPUResource != "" {
+		return fleet, nil
+	}
 	var claims resourcev1.ResourceClaimList
 	if err := r.fleetReader().List(ctx, &claims, client.InNamespace(r.Namespace), client.MatchingLabels{LabelManaged: "true"}); err != nil {
 		return nil, fmt.Errorf("list resourceclaims: %w", err)
@@ -236,9 +257,9 @@ func fleetForWorkload(fleet *placement.Fleet, queued bool, accelType string) *pl
 // foreignHostBytes sums, per node, the memory requests of pods not tracked on
 // a ClaimLedger: anything outside the worker namespace, and anything in it
 // without a claim label (including exclusive GPU pods backed by
-// ResourceClaimTemplates). Managed worker pods on TPU nodes are skipped
-// because each TPU worker holds a whole node until it exits, so its memory
-// must not disqualify the node shape from queueing. Finished pods hold
+// ResourceClaimTemplates). A pod holding a TPU node's chips is skipped in any
+// namespace, because its memory frees with the node and must not disqualify
+// the node shape from queueing. Finished pods hold
 // nothing. The request follows kube-scheduler's arithmetic: the larger of the
 // containers' sum and any single init container, plus the pod overhead.
 func foreignHostBytes(pods []corev1.Pod, namespace string, nodes map[string]*placement.Node) map[string]int64 {
@@ -252,13 +273,20 @@ func foreignHostBytes(pods []corev1.Pod, namespace string, nodes map[string]*pla
 			if pod.Labels[LabelClaim] != "" {
 				continue
 			}
-			if pod.Labels[LabelWorker] != "" && nodes[pod.Spec.NodeName] != nil && nodes[pod.Spec.NodeName].Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
-				continue
-			}
+		}
+		if node := nodes[pod.Spec.NodeName]; node != nil && node.Type == string(openrlv1alpha1.AcceleratorTypeTPU) && requestsTPU(pod) {
+			continue
 		}
 		reserved[pod.Spec.NodeName] += podHostRequestBytes(pod)
 	}
 	return reserved
+}
+
+func requestsTPU(pod *corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Spec.Containers, func(c corev1.Container) bool {
+		chips := c.Resources.Requests[TPUResource]
+		return !chips.IsZero()
+	})
 }
 
 func podHostRequestBytes(pod *corev1.Pod) int64 {

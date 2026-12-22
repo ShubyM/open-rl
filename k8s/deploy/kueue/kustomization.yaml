@@ -1,0 +1,99 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Deploy into a pre-existing namespace (such as openrl-system or a team
+# namespace) that already holds open-rl-shared-pvc and the target LocalQueue.
+# The platform owns the Namespace, ResourceFlavors, and ClusterQueues.
+namespace: openrl-system
+resources:
+  - ../base
+
+configMapGenerator:
+  - name: open-rl-admission
+    literals:
+      - OPEN_RL_KUEUE_QUEUE=openrl-lq
+      - OPEN_RL_GPU_ALLOCATOR=device-plugin
+      # Optional override for non-NVIDIA extended resources (defaults to nvidia.com/gpu).
+      # - OPEN_RL_GPU_RESOURCE=nvidia.com/gpu
+      # Opt in for mixed GPU sizes; publish this MiB label on every GPU ResourceFlavor and matching node.
+      # - OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory
+
+patches:
+  # Never manage or delete a pre-existing namespace from this overlay.
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: openrl-system
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: open-rl-api-server
+      spec:
+        template:
+          spec:
+            containers:
+              - name: api-server
+                envFrom:
+                  - configMapRef:
+                      name: open-rl-admission
+                env:
+                  - name: OPEN_RL_ENABLE_FFT
+                    value: "true"
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: open-rl-scheduler
+      spec:
+        template:
+          spec:
+            containers:
+              - name: manager
+                envFrom:
+                  - configMapRef:
+                      name: open-rl-admission
+  # GPU-only installations need no cross-namespace pod or ResourceSlice access.
+  # For TPU host memory accounting, see the optional list permission in README.md.
+  - target:
+      kind: ClusterRole
+      name: open-rl-fleet-reader
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: open-rl-plugin-node-reader
+      - op: replace
+        path: /rules
+        value:
+          - apiGroups: [""]
+            resources: ["nodes"]
+            verbs: ["get", "list", "watch"]
+  - target:
+      kind: ClusterRoleBinding
+      name: open-rl-fleet-reader
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: open-rl-plugin-node-reader-ns
+      - op: replace
+        path: /roleRef/name
+        value: open-rl-plugin-node-reader
+
+# Derive the ClusterRoleBinding name and service account namespace from this installation.
+replacements:
+  - source:
+      kind: Deployment
+      name: open-rl-scheduler
+      fieldPath: metadata.namespace
+    targets:
+      - select:
+          kind: ClusterRoleBinding
+        fieldPaths: [subjects.0.namespace]
+      - select:
+          kind: ClusterRoleBinding
+        fieldPaths: [metadata.name]
+        options:
+          delimiter: "-"
+          index: 5

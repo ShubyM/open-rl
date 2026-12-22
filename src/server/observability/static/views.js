@@ -130,8 +130,13 @@ export function renderNodes(inventory) {
           const track = devices.length
             ? `<div class="gpu-capacity"><div class="gpu-lane-ids" style="grid-auto-rows:${height}px">${devices.map((d) => `<span title="${escape(d.id)}">${escape(deviceLabel(d.name))}</span>`).join("")}</div><div class="capacity-track" style="height:${devices.length * height}px;--gpu-lane-height:${height}px">${bars}</div></div>`
             : "";
-          const unmappedHtml = unmapped.map((p) => `<button type="button" class="capacity-allocation unknown-mapping ${placementColor(p)}" data-key="unmapped:${escape(p.id)}" data-placement="${escape(p.id)}" data-placement-node="${escape(item.name)}" aria-expanded="${p.id === view.placement}"><span class="allocation-name">${escape(p.label)}</span><span class="allocation-count">${p.device_count} GPU${p.device_count === 1 ? "" : "s"}</span></button>`).join("");
-          const noteHtml = unmapped.length ? `<span class="muted micro">Device mapping unavailable</span>` : !devices.length && item.gpu_capacity ? `<p class="empty-state">GPUs without DRA devices</p>` : "";
+          const unmappedHtml = unmapped.map((p) => `<button type="button" class="capacity-allocation unknown-mapping ${placementColor(p)}" data-key="unmapped:${escape(p.id)}" data-placement="${escape(p.id)}" data-placement-node="${escape(item.name)}" aria-expanded="${p.id === view.placement}"><span class="allocation-name">${escape(p.label)}</span><span class="allocation-count">${p.device_count || "—"} GPU${p.device_count === 1 ? "" : "s"}</span></button>`).join("");
+          const devicePlugin = Boolean(item.device_plugin);
+          const noteHtml = unmapped.length
+            ? `<span class="muted micro">${devicePlugin ? "Device plugin (no per-GPU UUIDs)" : "Device mapping unavailable"}</span>`
+            : !devices.length && item.gpu_capacity
+              ? `<p class="empty-state">${devicePlugin ? "Device-plugin GPUs" : "GPUs without DRA devices"}</p>`
+              : "";
 
           let detailHtml = "";
           if (item.name === view.node) {
@@ -440,7 +445,7 @@ export function renderRun(inventory) {
     const duty = Object.fromEntries((busy.data?.series || []).filter((s) => s.points.length).map((s) => [s.labels.UUID, Math.round(s.points.at(-1)[1])]));
     const slots = Object.fromEntries((busy.data?.series || []).filter((s) => s.labels.gpu != null).map((s) => [s.labels.UUID, s.labels.gpu]));
     const clipped = clipPlacements(adaptLanes(detail.data?.lanes || [], inventory.runs, view.id), range, detail.error, detail.status);
-    panel = `<div class="run-activity">${renderActivity({ placements: clipped, range, inventory, acrossNodes: true, duty, slots, error: detail.error, pending: detail.pending, pickLogs: true })}</div>`;
+    panel = `<div class="run-activity">${renderActivity({ placements: clipped, range, inventory, acrossNodes: true, duty, dutyError: busy.error || busy.data?.error, slots, error: detail.error, pending: detail.pending, pickLogs: true })}</div>`;
   }
 
   const problems = (run.pods || []).filter((p) => p.problem).map((p) => `<p class="source-error" role="status">${escape(`${p.name}: ${p.problem}`)}</p>`).join("");
