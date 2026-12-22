@@ -164,16 +164,15 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if tpu || !request.Shareable {
 		return r.placeExclusive(ctx, scope)
 	}
-	scope.claimName = worker.Status.ClaimName
-	if r.GPUResource != "" && pod != nil {
-		// Keep observing a shared pod started before switching to device-plugin mode.
-		return r.reportPlacement(ctx, scope)
-	}
-	if pod == nil {
-		if err := r.validateDeploymentPolicy(&worker, request); err != nil {
-			return ctrl.Result{}, r.fail(ctx, &worker, "InvalidSpec", err.Error())
+	if r.GPUResource != "" {
+		if pod != nil {
+			// Keep observing a shared pod started before switching to device-plugin mode.
+			scope.claimName = pod.Labels[LabelClaim]
+			return r.reportPlacement(ctx, scope)
 		}
+		return r.rejectNewWorker(ctx, scope, "GPU time slicing requires DRA. Set openrl.exclusive=true for device-plugin workers")
 	}
+	scope.claimName = worker.Status.ClaimName
 	return r.placeShared(ctx, scope)
 }
 
@@ -191,18 +190,6 @@ func (r *WorkloadReconciler) validateWorkerSpec(worker *openrlv1alpha1.Workload,
 		if worker.Spec.PodGroupSize < 2 {
 			return fmt.Errorf("spec.podGroup requires spec.podGroupSize >= 2")
 		}
-	}
-	return nil
-}
-
-// validateDeploymentPolicy checks installation settings that can change across
-// restarts, so existing pods stay tracked rather than failing while running.
-func (r *WorkloadReconciler) validateDeploymentPolicy(worker *openrlv1alpha1.Workload, request placement.Request) error {
-	if r.pluginGPU(worker) && request.Shareable {
-		return fmt.Errorf("GPU time slicing requires DRA. Set openrl.exclusive=true for device-plugin workers")
-	}
-	if r.RequiredQueue != "" && !request.Shareable && worker.Spec.QueueName != r.RequiredQueue {
-		return fmt.Errorf("spec.queueName must be %q for this namespace", r.RequiredQueue)
 	}
 	return nil
 }
@@ -226,6 +213,32 @@ func isTerminalPod(pod *corev1.Pod) bool {
 	return pod != nil && (pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded)
 }
 
+// deleteUnboundPod decides on the live pod. The resourceVersion precondition
+// makes the delete lose to a concurrent bind.
+func (r *WorkloadReconciler) deleteUnboundPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName string) error {
+	pod, err := r.readPod(ctx, r.fleetReader(), podName)
+	if err != nil || pod == nil {
+		return err
+	}
+	if !metav1.IsControlledBy(pod, worker) || pod.Spec.NodeName != "" || !pod.DeletionTimestamp.IsZero() || isTerminalPod(pod) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}))
+}
+
+// rejectNewWorker fails a worker this installation will not start. A pod the
+// cache has not caught up with means the worker already started, so keep it.
+func (r *WorkloadReconciler) rejectNewWorker(ctx context.Context, scope *placementScope, message string) (ctrl.Result, error) {
+	live, err := r.readPod(ctx, r.fleetReader(), scope.podName)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if live != nil {
+		return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+	}
+	return ctrl.Result{}, r.failCleared(ctx, scope.worker, "InvalidSpec", message)
+}
+
 // handleLostPod fails stateful trainers and non-retriable PodGroup members on
 // preemption or pod deletion instead of respawning them.
 func (r *WorkloadReconciler) handleLostPod(ctx context.Context, worker *openrlv1alpha1.Workload, pod *corev1.Pod, podName string) (bool, ctrl.Result, error) {
@@ -247,6 +260,10 @@ func (r *WorkloadReconciler) handleLostPod(ctx context.Context, worker *openrlv1
 	if worker.Status.Phase == openrlv1alpha1.PhaseFailed {
 		if (pod == nil || (r.pluginGPU(worker) && isTerminalPod(pod))) && hasPlacement {
 			return true, ctrl.Result{}, r.patchStatus(ctx, worker, clearPlacement)
+		}
+		// This worker never recovers, so its unbound pod must not bind later.
+		if pod != nil && pod.Spec.NodeName == "" {
+			return true, ctrl.Result{}, r.deleteUnboundPod(ctx, worker, podName)
 		}
 		return true, ctrl.Result{}, nil
 	}
@@ -304,8 +321,9 @@ func (r *WorkloadReconciler) placeExclusive(ctx context.Context, scope *placemen
 		return res, err
 	}
 	if pod == nil {
-		if err := r.validateDeploymentPolicy(worker, scope.request); err != nil {
-			return ctrl.Result{}, r.failCleared(ctx, worker, "InvalidSpec", err.Error())
+		// The required queue can change across restarts, so only new pods are held to it.
+		if r.RequiredQueue != "" && worker.Spec.QueueName != r.RequiredQueue {
+			return r.rejectNewWorker(ctx, scope, fmt.Sprintf("spec.queueName must be %q for this namespace", r.RequiredQueue))
 		}
 		return r.createExclusivePod(ctx, scope)
 	}
@@ -604,6 +622,14 @@ func (r *WorkloadReconciler) reportPlacement(ctx context.Context, scope *placeme
 			reason = placement.Explain(scope.request, scope.fleet, reason)
 		}
 		if !isSchedulingGated(scope.worker) && r.expired(scope.worker) {
+			// The cached pod can lag a bind, and a failed trainer does not recover.
+			live, err := r.readPod(ctx, r.fleetReader(), scope.podName)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if live == nil || unschedulableMessage(live) == "" {
+				return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+			}
 			return ctrl.Result{}, r.fail(ctx, scope.worker, "Unschedulable", reason)
 		}
 		return ctrl.Result{RequeueAfter: r.RetryInterval}, r.patchStatus(ctx, scope.worker, func(status *openrlv1alpha1.WorkloadStatus) {

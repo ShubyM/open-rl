@@ -26,9 +26,14 @@ def gpu_plugin_resource() -> str:
   if allocator != "device-plugin":
     raise ValueError(f"OPEN_RL_GPU_ALLOCATOR must be 'dra' or 'device-plugin', got {allocator!r}")
   resource = resource or "nvidia.com/gpu"
-  domain, sep, name = resource.partition("/")
+  domain, _, name = resource.partition("/")
   if (
-    not sep or not name or resource.startswith("requests.") or domain in ("kubernetes.io", "k8s.io") or domain.endswith((".kubernetes.io", ".k8s.io"))
+    not domain
+    or not name
+    or "/" in name
+    or resource.startswith("requests.")
+    or domain in ("kubernetes.io", "k8s.io")
+    or domain.endswith((".kubernetes.io", ".k8s.io"))
   ):
     raise ValueError(f"invalid OPEN_RL_GPU_RESOURCE {resource!r}")
   return resource

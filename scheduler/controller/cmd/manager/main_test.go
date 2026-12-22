@@ -16,6 +16,7 @@ func TestParseGPUAllocator(t *testing.T) {
 	for _, tc := range [][3]string{
 		{"", "nvidia.com/gpu", ""},
 		{"dra", "nvidia.com/gpu", ""},
+		{"dra", "", "nvidia.com/gpu.memory"},
 		{"bogus", "", ""},
 		{"device-plugin", "gpu", ""},
 		{"device-plugin", "requests.nvidia.com/gpu", ""},

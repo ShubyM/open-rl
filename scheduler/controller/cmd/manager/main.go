@@ -199,7 +199,10 @@ func parseGPUAllocator(allocator, resource, memoryLabel string) (string, string,
 		if resource != "" {
 			return "", "", "", fmt.Errorf("gpu-resource %q requires gpu-allocator=device-plugin", resource)
 		}
-		return allocator, "", memoryLabel, nil
+		if memoryLabel != "" {
+			return "", "", "", fmt.Errorf("gpu-memory-label %q requires gpu-allocator=device-plugin", memoryLabel)
+		}
+		return allocator, "", "", nil
 	case "device-plugin":
 		if resource == "" {
 			resource = "nvidia.com/gpu"

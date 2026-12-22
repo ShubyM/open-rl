@@ -55,8 +55,9 @@ authenticate team membership or accept a queue name from client metadata.
    `ClusterRole`; delete only that installation's namespaced resources and
    per-namespace `ClusterRoleBinding`. The base overlay sets
    `OPEN_RL_PLACEMENT_TIMEOUT=0`, so a pod admitted to a flavor it cannot bind
-   stays pending until its `Workload` is deleted unless you set a finite
-   timeout.
+   stays pending and holds quota until its `Workload` is deleted. With a finite
+   timeout, the scheduler fails unplaced trainers and gang members and deletes
+   their pods. Kueue releases a gang's quota once every member has stopped.
 
 ## Quota examples
 
@@ -143,7 +144,7 @@ both GPU and TPU pools, with no GPU-only `nodeLabels`) and place
 `nvidia.com/gpu` and `google.com/tpu` in separate `resourceGroups` entries,
 including on lending queues when borrowing. Otherwise TPU pods draw host memory
 from a GPU flavor and inherit its `nvidia.com/gpu.memory` node selector (see
-[docs/setup/kueue.md](../../docs/setup/kueue.md)). Before choosing a whole TPU
+[docs/setup/kueue.md](../../../docs/setup/kueue.md)). Before choosing a whole TPU
 node, the scheduler counts host memory reserved by pods on each candidate TPU
 node. For mixed installations only, grant the shared control-plane service
 account cluster-wide pod listing. Substitute the installation namespace below.

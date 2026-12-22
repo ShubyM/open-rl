@@ -68,7 +68,7 @@ async def activity(since: Bound = None, until: Bound = None, run_id: str | None 
   held = await fleet.holdings()
   low, high = epoch(since), epoch(until)
   lanes = fleet.lanes(held, low, high, run_id, node_id)
-  await fleet.active_runs(lanes, low, high)
+  await fleet.active_runs(lanes)
   return {"since": since, "until": until, "errors": held["errors"], "lanes": lanes}
 
 

@@ -486,6 +486,47 @@ func TestPluginTPUForbidden(t *testing.T) {
 	}
 }
 
+func TestPluginTimeoutDeletesUnplacedPod(t *testing.T) {
+	ctx := context.Background()
+	w := trainerWorker("trainer", "job")
+	w.Spec.Exclusive, w.Spec.QueueName = true, "openrl-lq"
+	r := pluginReconciler(t, w)
+	settle(t, r, w.Name)
+	pod := getPod(t, r, "orw-trainer")
+	pod.Spec.SchedulingGates = nil
+	if err := r.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	markUnschedulable(t, r, w.Name, time.Now())
+	runReconcile(t, r, w.Name)
+	r.PlacementTimeout = time.Nanosecond
+
+	// The cache still shows an unschedulable pod that is already running.
+	bound := getPod(t, r, "orw-trainer")
+	bound.Spec.NodeName, bound.Status = "gpu-a", corev1.PodStatus{Phase: corev1.PodRunning}
+	r.reader = newReconciler(t, getWorker(t, r, w.Name), bound).Client
+	runReconcile(t, r, w.Name)
+	if st := getWorker(t, r, w.Name).Status; st.Phase == openrlv1alpha1.PhaseFailed {
+		t.Fatalf("stale cache timed out a running trainer: %+v", st)
+	}
+	r.reader = nil
+
+	runReconcile(t, r, w.Name)
+	runReconcile(t, r, w.Name)
+	if st := getWorker(t, r, w.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || getPod(t, r, "orw-trainer") != nil {
+		t.Fatalf("timed-out trainer left a pod that could still bind: %+v", st)
+	}
+
+	// Someone else's pod under the same name is left alone.
+	if err := r.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "orw-trainer", Namespace: testNamespace}}); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, w.Name)
+	if getPod(t, r, "orw-trainer") == nil {
+		t.Fatal("deleted a pod the Workload does not own")
+	}
+}
+
 func TestPluginNodeWatchAndLifecycle(t *testing.T) {
 	ctx := context.Background()
 	a, b := trainerWorker("a", "ja"), trainerWorker("b", "jb")
@@ -529,8 +570,9 @@ func TestPluginNodeWatchAndLifecycle(t *testing.T) {
 	// DRA keeps unqueued shared FFT under RequiredQueue and retains TPU WaitingForCapacity prefix.
 	shared, tw := trainerWorker("shared", "js"), tpuWorker("tpu-tr", "jt")
 	dra := newReconciler(t, append(append(enabledNode(), tpuNode("tpu", "tpu-v6e-slice")...), shared, tw)...)
+	settle(t, dra, tw.Name)
 	dra.RequiredQueue = "openrl-lq"
-	settle(t, dra, shared.Name, tw.Name)
+	settle(t, dra, shared.Name)
 	markUnschedulable(t, dra, tw.Name, time.Now())
 	runReconcile(t, dra, tw.Name)
 	if getWorker(t, dra, shared.Name).Status.Phase == openrlv1alpha1.PhaseFailed || !strings.HasPrefix(getWorker(t, dra, tw.Name).Status.Reason, "WaitingForCapacity:") {

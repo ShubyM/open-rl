@@ -12,6 +12,7 @@ import os
 import subprocess
 import threading
 import time
+import uuid
 from typing import Any, cast
 
 import pytest
@@ -176,25 +177,31 @@ def test_kueue_cohort_borrow_preempt_and_resume() -> None:
   def orw_pods() -> list[dict[str, Any]]:
     return [p for p in kctl_json("get", "pods", "-n", NS)["items"] if p["metadata"]["name"].startswith("orw-")]
 
-  test_jobs = ((team_a, "team-a-train"), (team_a, "team-a-reclaim"), (team_b, "team-b-eval"), (team_b, "team-b-reclaim"))
+  # Unique names, so cleanup never touches a team's own jobs.
+  run = uuid.uuid4().hex[:6]
+  train, reclaim_a, evaluate, reclaim_b = (f"openrl-e2e-{name}-{run}" for name in ("train", "reclaim-a", "eval", "reclaim-b"))
+  test_jobs = ((team_a, train), (team_a, reclaim_a), (team_b, evaluate), (team_b, reclaim_b))
 
-  def cleanup(created_workloads: bool = False) -> None:
+  def workloads() -> set[str]:
+    return {w["metadata"]["name"] for w in kctl_json("get", "workloads.openrl.io", "-n", NS)["items"]}
+
+  preexisting = workloads()
+
+  def cleanup() -> None:
     for ns, name in test_jobs:
       kctl("delete", "job", name, "-n", ns, "--ignore-not-found=true", "--wait=false", check=False)
-    if created_workloads:
-      for item in kctl_json("get", "workloads.openrl.io", "-n", NS)["items"]:
-        kctl("delete", "workloads.openrl.io", item["metadata"]["name"], "-n", NS, "--ignore-not-found=true", "--wait=false", check=False)
+    for name in workloads() - preexisting:
+      kctl("delete", "workloads.openrl.io", name, "-n", NS, "--ignore-not-found=true", "--wait=false", check=False)
     wait_for("test jobs cleared", lambda: not any(kctl("get", "job", n, "-n", ns, check=False).strip() for ns, n in test_jobs), timeout=120)
 
-  cleanup()
   if orw_pods() or any(cq_usage(q)["gpu_total"] > 0 or cq_usage(q)["pending"] > 0 for q in cqs):
     pytest.skip("ClusterQueues or target namespace already have active workloads; refusing to delete unrelated jobs")
   sc = tinker.ServiceClient(base_url=base_url(), api_key=os.getenv("TINKER_API_KEY", "tml-dummy-key"))
   try:
     # 1. Leave 1 GPU free; a 2-GPU exclusive RL PodGroup must stay SchedulingGated with 0 borrowed.
-    submit_team_job(team_a, "team-a-train", a_gpus)
+    submit_team_job(team_a, train, a_gpus)
     if b_gpus > 1:
-      submit_team_job(team_b, "team-b-eval", b_gpus - 1)
+      submit_team_job(team_b, evaluate, b_gpus - 1)
     wait_for(
       "team jobs running with 1 GPU free",
       lambda: cq_usage(f"{team_a}-cq")["gpu_total"] == a_gpus and cq_usage(f"{team_b}-cq")["gpu_total"] == b_gpus - 1,
@@ -204,7 +211,7 @@ def test_kueue_cohort_borrow_preempt_and_resume() -> None:
     assert cq_usage(openrl_cq)["gpu_total"] == 0 and cq_usage(openrl_cq)["pending"] == 1
 
     # 2. Free team-a; OpenRL borrows 2 GPUs atomically, trains, samples, and saves state.
-    kctl("delete", "job", "team-a-train", "-n", team_a, "--wait=true")
+    kctl("delete", "job", train, "-n", team_a, "--wait=true")
     wait_for("OpenRL borrowed 2 GPUs", lambda: cq_usage(openrl_cq)["gpu_total"] == 2 and cq_usage(openrl_cq)["gpu_borrowed"] == 2)
     tc = tc_fut.result()
     tok = tc.get_tokenizer()
@@ -217,8 +224,8 @@ def test_kueue_cohort_borrow_preempt_and_resume() -> None:
     ckpt = tc.save_state(name="kueue-preempt-ckpt").result().path
 
     # 3. Reclaim all nominal GPUs; OpenRL fails fast with RequestFailedError and 0 respawned pods.
-    submit_team_job(team_a, "team-a-reclaim", a_gpus)
-    submit_team_job(team_b, "team-b-reclaim", 1)
+    submit_team_job(team_a, reclaim_a, a_gpus)
+    submit_team_job(team_b, reclaim_b, 1)
     caught: list[BaseException] = []
 
     def poll_until_preempted() -> None:
@@ -239,12 +246,12 @@ def test_kueue_cohort_borrow_preempt_and_resume() -> None:
     assert not orw_pods(), f"Preempted OpenRL gang respawned pods: {[p['metadata']['name'] for p in orw_pods()]}"
 
     # 4. Free team-a again; resume weights + optimizer state on a fresh PodGroup.
-    kctl("delete", "job", "team-a-reclaim", "-n", team_a, "--wait=true")
+    kctl("delete", "job", reclaim_a, "-n", team_a, "--wait=true")
     resumed = sc.create_training_client_from_state_with_optimizer(ckpt, user_metadata=cast(Any, RL_META)).result()
     loss2 = resumed.forward_backward([datum], "cross_entropy").result().metrics["loss:mean"]
     resumed.optim_step(types.AdamParams(learning_rate=1e-4)).result()
     assert loss2 < loss1, f"Expected resumed loss ({loss2}) < initial loss ({loss1})"
     sc.close("success").result()
   finally:
-    cleanup(created_workloads=True)
+    cleanup()
     wait_for("queues and worker pods idle", lambda: not orw_pods() and all(cq_usage(q)["gpu_total"] == 0 for q in cqs), timeout=120)
