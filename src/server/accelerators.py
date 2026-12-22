@@ -7,12 +7,18 @@ the model's metadata record.
 """
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from training.types import FineTuningType
 
 Accelerator = Literal["gpu", "tpu"]
+
+
+# Kubernetes' IsQualifiedName with a required domain, as the scheduler checks it.
+DNS_LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+QUALIFIED_NAME = re.compile(rf"(?=[^/]{{1,253}}/){DNS_LABEL}(\.{DNS_LABEL})*/(?=.{{1,63}}$)[A-Za-z0-9]([-\w.]*[A-Za-z0-9])?", re.ASCII)
 
 
 def gpu_plugin_resource() -> str:
@@ -26,11 +32,9 @@ def gpu_plugin_resource() -> str:
   if allocator != "device-plugin":
     raise ValueError(f"OPEN_RL_GPU_ALLOCATOR must be 'dra' or 'device-plugin', got {allocator!r}")
   resource = resource or "nvidia.com/gpu"
-  domain, _, name = resource.partition("/")
+  domain = resource.partition("/")[0]
   if (
-    not domain
-    or not name
-    or "/" in name
+    not QUALIFIED_NAME.fullmatch(resource)
     or resource.startswith("requests.")
     or domain in ("kubernetes.io", "k8s.io")
     or domain.endswith((".kubernetes.io", ".k8s.io"))
@@ -85,7 +89,10 @@ class PodSpec:
 
 def pod_spec(accelerator: Accelerator, role: str) -> PodSpec:
   if accelerator == "gpu":
-    return PodSpec("OPEN_RL_WORKER_IMAGE", "ghcr.io/openrl-dev/openrl/server:latest", "nvidia.com/gpu", None, "OPEN_RL_GPU_WORKER_ENV_CONFIGMAP")
+    # GKE taints every NVIDIA pool nvidia.com/gpu, including ones that advertise another nvidia.com resource such as a MIG slice.
+    resource = gpu_plugin_resource()
+    toleration_key = resource if resource and not resource.startswith("nvidia.com/") else "nvidia.com/gpu"
+    return PodSpec("OPEN_RL_WORKER_IMAGE", "ghcr.io/openrl-dev/openrl/server:latest", toleration_key, None, "OPEN_RL_GPU_WORKER_ENV_CONFIGMAP")
   # GKE taints TPU nodes with google.com/tpu. Both roles outgrow a container's 64 MB /dev/shm: torch_tpu writes a
   # copy of every compiled program there (its tier-2 cache, always on with the tier-3 cache), and vLLM on TPU uses
   # it for its own shared memory too. Leave sizeLimit unset (matching multi-GPU dshm) so tmpfs scales with the

@@ -223,7 +223,16 @@ func (r *WorkloadReconciler) deleteUnboundPod(ctx context.Context, worker *openr
 	if !metav1.IsControlledBy(pod, worker) || pod.Spec.NodeName != "" || !pod.DeletionTimestamp.IsZero() || isTerminalPod(pod) {
 		return nil
 	}
+	return r.deletePodVersion(ctx, pod)
+}
+
+func (r *WorkloadReconciler) deletePodVersion(ctx context.Context, pod *corev1.Pod) error {
 	return client.IgnoreNotFound(r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}))
+}
+
+// neverRespawns covers stateful trainers and non-retriable PodGroup members.
+func neverRespawns(worker *openrlv1alpha1.Workload) bool {
+	return worker.Spec.Role == openrlv1alpha1.RoleTrainer || worker.Spec.PodGroup != ""
 }
 
 // rejectNewWorker fails a worker this installation will not start. A pod the
@@ -242,7 +251,7 @@ func (r *WorkloadReconciler) rejectNewWorker(ctx context.Context, scope *placeme
 // handleLostPod fails stateful trainers and non-retriable PodGroup members on
 // preemption or pod deletion instead of respawning them.
 func (r *WorkloadReconciler) handleLostPod(ctx context.Context, worker *openrlv1alpha1.Workload, pod *corev1.Pod, podName string) (bool, ctrl.Result, error) {
-	if worker.Spec.Role != openrlv1alpha1.RoleTrainer && worker.Spec.PodGroup == "" {
+	if !neverRespawns(worker) {
 		return false, ctrl.Result{}, nil
 	}
 	hasPlacement := worker.Status.NodeName != "" || worker.Status.ClaimName != "" ||
@@ -331,6 +340,7 @@ func (r *WorkloadReconciler) placeExclusive(ctx context.Context, scope *placemen
 		return res, err
 	}
 	scope.claimName = generatedClaimName(pod)
+	scope.deleteOnTimeout = neverRespawns(worker)
 	return r.reportPlacement(ctx, scope)
 }
 
@@ -431,6 +441,8 @@ type placementScope struct {
 	pod       *corev1.Pod
 	podName   string
 	claimName string
+
+	deleteOnTimeout bool
 }
 
 type placementPhaseResult struct {
@@ -629,6 +641,15 @@ func (r *WorkloadReconciler) reportPlacement(ctx context.Context, scope *placeme
 			}
 			if live == nil || unschedulableMessage(live) == "" {
 				return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+			}
+			// Delete first. A bind in between fails the delete, so the worker
+			// keeps running instead of being marked Failed while it holds GPUs.
+			if scope.deleteOnTimeout && metav1.IsControlledBy(live, scope.worker) {
+				if err := r.deletePodVersion(ctx, live); apierrors.IsConflict(err) {
+					return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+				} else if err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 			return ctrl.Result{}, r.fail(ctx, scope.worker, "Unschedulable", reason)
 		}

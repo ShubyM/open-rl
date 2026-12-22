@@ -24,8 +24,8 @@ pytestmark = [pytest.mark.e2e, pytest.mark.kueue]
 CTX = os.getenv("KUEUE_CONTEXT", "")
 NS = os.getenv("KUEUE_NAMESPACE", "openrl-system")
 PREFIX = os.getenv("KUEUE_PREFIX", "")
-GPU_MODE = os.getenv("KUEUE_GPU_MODE", "dra")
-GPU_RESOURCE = os.getenv("OPEN_RL_GPU_RESOURCE", "nvidia.com/gpu")
+GPU_MODE = os.getenv("KUEUE_GPU_MODE") or os.getenv("OPEN_RL_GPU_ALLOCATOR") or "dra"
+GPU_RESOURCE = os.getenv("OPEN_RL_GPU_RESOURCE") or "nvidia.com/gpu"
 RL_META = {"openrl.exclusive": True, "openrl.recipe": "rl"}
 
 
@@ -112,7 +112,7 @@ def test_plugin_memory_admission() -> None:
   """Kueue should admit an exact fit on the first flavor and skip it for a larger worker."""
   if not (queue := os.getenv("KUEUE_MEMORY_TEST_QUEUE")):
     pytest.skip("Set KUEUE_MEMORY_TEST_QUEUE to a LocalQueue with two idle GPU flavors")
-  label = os.getenv("OPEN_RL_GPU_MEMORY_LABEL", "nvidia.com/gpu.memory")
+  label = os.getenv("OPEN_RL_GPU_MEMORY_LABEL") or "nvidia.com/gpu.memory"
   cq = kctl_json("get", "localqueue", queue, "-n", NS)["spec"]["clusterQueue"]
   groups = kctl_json("get", "clusterqueue", cq)["spec"]["resourceGroups"]
   flavors = next(g["flavors"] for g in groups if GPU_RESOURCE in g["coveredResources"])

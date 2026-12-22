@@ -23,7 +23,9 @@ authenticate team membership or accept a queue name from client metadata.
    `OPEN_RL_KUEUE_QUEUE` to the target namespace and `LocalQueue`. The API
    server stamps the queue on each Workload, and the scheduler rejects missing
    or mismatched queues. Keep the hashed ConfigMap reference on both
-   deployments so config changes roll both pods.
+   deployments so config changes roll both pods. Edit or copy the file itself:
+   a child overlay that changes the namespace does not update the namespace in
+   the `ClusterRoleBinding`.
 4. Keep `OPEN_RL_GPU_ALLOCATOR=device-plugin` (the default outside this
    overlay is `dra`). The extended resource defaults to `nvidia.com/gpu`; set
    the optional `OPEN_RL_GPU_RESOURCE` override only if your device plugin
@@ -58,6 +60,35 @@ authenticate team membership or accept a queue name from client metadata.
    stays pending and holds quota until its `Workload` is deleted. With a finite
    timeout, the scheduler fails unplaced trainers and gang members and deletes
    their pods. Kueue releases a gang's quota once every member has stopped.
+
+Before switching an installation from DRA to the device plugin, let its running
+jobs finish or stop them. The scheduler does not read DRA allocations in
+device-plugin mode.
+
+## Tainted GPU pools
+
+Platforms often taint a GPU pool so that only certain pods can run there.
+OpenRL workers tolerate `nvidia.com/gpu`. For any other taint, list the
+toleration on the pool's `ResourceFlavor`, and Kueue adds it to every pod it
+admits to that flavor:
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata: {name: openrl-gpu}
+spec:
+  nodeLabels: {cloud.google.com/gke-nodepool: openrl-gpu}
+  tolerations:
+    - key: openrl.io/dedicated
+      operator: Exists
+      effect: NoSchedule
+```
+
+Every job admitted to the flavor gets the toleration, whichever team it comes
+from. To keep the pool for OpenRL, list this flavor only in OpenRL's
+`ClusterQueue`. GKE's device plugin runs on nodes with any taint. Other
+DaemonSets the nodes need, such as a metrics exporter, must tolerate it
+themselves.
 
 ## Quota examples
 

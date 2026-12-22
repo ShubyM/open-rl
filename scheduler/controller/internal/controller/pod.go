@@ -256,9 +256,8 @@ func (r *WorkloadReconciler) basePod(worker *openrlv1alpha1.Workload, podName st
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
 	}
-	if worker.Spec.PriorityClassName != "" {
-		pod.Spec.PriorityClassName = worker.Spec.PriorityClassName
-	}
+	// Priority comes only from the Workload spec, never from its template.
+	pod.Spec.PriorityClassName, pod.Spec.Priority = worker.Spec.PriorityClassName, nil
 
 	pod.Labels["app"] = "open-rl-" + string(worker.Spec.Role) + "-worker"
 	// Label values cap at 63 characters and forbid dots; names do neither.

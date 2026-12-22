@@ -509,9 +509,23 @@ func TestPluginTimeoutDeletesUnplacedPod(t *testing.T) {
 	if st := getWorker(t, r, w.Name).Status; st.Phase == openrlv1alpha1.PhaseFailed {
 		t.Fatalf("stale cache timed out a running trainer: %+v", st)
 	}
+	// The bind lands between the live read and the delete.
+	stale := getPod(t, r, "orw-trainer")
+	pod = stale.DeepCopy()
+	pod.Spec.NodeName = "gpu-a"
+	if err := r.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.deletePodVersion(ctx, stale); !apierrors.IsConflict(err) || getPod(t, r, "orw-trainer") == nil {
+		t.Fatalf("deleted a pod that had just bound: %v", err)
+	}
+	pod.Spec.NodeName = ""
+	if err := r.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
 	r.reader = nil
 
-	runReconcile(t, r, w.Name)
+	// One reconcile does both, so the worker is never Failed with a live pod.
 	runReconcile(t, r, w.Name)
 	if st := getWorker(t, r, w.Name).Status; st.Phase != openrlv1alpha1.PhaseFailed || getPod(t, r, "orw-trainer") != nil {
 		t.Fatalf("timed-out trainer left a pod that could still bind: %+v", st)

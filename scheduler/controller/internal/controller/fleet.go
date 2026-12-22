@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -256,9 +257,9 @@ func fleetForWorkload(fleet *placement.Fleet, queued bool, accelType string) *pl
 // foreignHostBytes sums, per node, the memory requests of pods not tracked on
 // a ClaimLedger: anything outside the worker namespace, and anything in it
 // without a claim label (including exclusive GPU pods backed by
-// ResourceClaimTemplates). Managed worker pods on TPU nodes are skipped
-// because each TPU worker holds a whole node until it exits, so its memory
-// must not disqualify the node shape from queueing. Finished pods hold
+// ResourceClaimTemplates). A pod holding a TPU node's chips is skipped in any
+// namespace, because its memory frees with the node and must not disqualify
+// the node shape from queueing. Finished pods hold
 // nothing. The request follows kube-scheduler's arithmetic: the larger of the
 // containers' sum and any single init container, plus the pod overhead.
 func foreignHostBytes(pods []corev1.Pod, namespace string, nodes map[string]*placement.Node) map[string]int64 {
@@ -272,13 +273,20 @@ func foreignHostBytes(pods []corev1.Pod, namespace string, nodes map[string]*pla
 			if pod.Labels[LabelClaim] != "" {
 				continue
 			}
-			if pod.Labels[LabelWorker] != "" && nodes[pod.Spec.NodeName] != nil && nodes[pod.Spec.NodeName].Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
-				continue
-			}
+		}
+		if node := nodes[pod.Spec.NodeName]; node != nil && node.Type == string(openrlv1alpha1.AcceleratorTypeTPU) && requestsTPU(pod) {
+			continue
 		}
 		reserved[pod.Spec.NodeName] += podHostRequestBytes(pod)
 	}
 	return reserved
+}
+
+func requestsTPU(pod *corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Spec.Containers, func(c corev1.Container) bool {
+		chips := c.Resources.Requests[TPUResource]
+		return !chips.IsZero()
+	})
 }
 
 func podHostRequestBytes(pod *corev1.Pod) int64 {

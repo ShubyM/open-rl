@@ -47,6 +47,7 @@ export function renderActivity({
   back = null,
   pickLogs = false,
   duty = null,
+  dutyError = null,
   slots = null,
 }) {
   const mode = acrossNodes ? ui.activityMode : "lanes";
@@ -108,7 +109,7 @@ export function renderActivity({
       const gpuEl = acrossNodes
         ? device && p.node
           ? `<button type="button" class="activity-gpu activity-gpu-toggle" data-toggle-gpu="${escape(key)}" aria-expanded="${isOpen}" title="${escape(`${device.id} · ${isOpen ? "Hide" : "Plot"} this GPU's duty cycle`)}"><span class="activity-chevron" aria-hidden="true">${isOpen ? "▾" : "▸"}</span>${escape(device.label)}</button>`
-          : `<span class="activity-gpu" title="${escape(device ? device.id : "This process recorded no GPUs")}">${escape(device?.label ?? "GPUs not recorded")}</span>`
+          : `<span class="activity-gpu" title="${escape(device ? device.id : p.device_count ? "The device plugin reports how many GPUs this process holds, not which ones" : "This process recorded no GPUs")}">${escape(device?.label ?? (p.device_count ? `${p.device_count} GPU${p.device_count === 1 ? "" : "s"}` : "GPUs not recorded"))}</span>`
         : "";
 
       const rl = rowLabel(p);
@@ -131,9 +132,11 @@ export function renderActivity({
   }
 
   const errHtml = error && shown.length ? `<p class="source-error" role="status">Activity unavailable: ${escape(error)}</p>` : "";
+  // Rows with a GPU carry their own duty chart and its error.
+  const dutyHtml = mode === "duty" && dutyError && !rows.some((row) => row.device) ? `<p class="muted" role="status">${escape(dutyError)}</p>` : "";
   const warnHtml = warnings.length ? `<p class="source-error" role="status">${escape(warnings.join(" · "))}</p>` : "";
   const srcHtml = showSource && activities.length ? `<p class="activity-source">${escape(activitySource(activities))}</p>` : "";
-  return `<section class="${acrossNodes ? "cross-node-activity run-activity" : ""}" aria-label="${acrossNodes ? "Run process activity" : "Node process activity"}" data-crosshair-host>${head}${body}${errHtml}${warnHtml}${srcHtml}<div class="activity-tooltip" role="tooltip" hidden><strong class="activity-tooltip-label"></strong><div class="activity-tooltip-time"></div><div class="activity-tooltip-detail"></div></div></section>`;
+  return `<section class="${acrossNodes ? "cross-node-activity run-activity" : ""}" aria-label="${acrossNodes ? "Run process activity" : "Node process activity"}" data-crosshair-host>${head}${body}${dutyHtml}${errHtml}${warnHtml}${srcHtml}<div class="activity-tooltip" role="tooltip" hidden><strong class="activity-tooltip-label"></strong><div class="activity-tooltip-time"></div><div class="activity-tooltip-detail"></div></div></section>`;
 }
 
 export function hoverActivity(section, event, range) {

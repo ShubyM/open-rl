@@ -10,6 +10,8 @@ For mixed GPU sizes, uncomment `OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory` 
 
 Full fine-tuning uses dedicated devices, including when evaluating a checkpoint saved under shared DRA placement. An evaluation sampler queues alone after training ends. LoRA adapters can still share a process, with one quota request per worker pod.
 
+On a shared cluster the GPU pool often carries its own taint. OpenRL workers tolerate only the GPU resource's taint, so the pool's `ResourceFlavor` lists the extra toleration in `spec.tolerations` and Kueue adds it to each pod it admits to that flavor. The taint keeps out pods that skip Kueue, and the queue's quota decides who gets in. DRA pools outside Kueue have no flavor to supply the toleration, so they still need the worker customization in #594.
+
 ## Default DRA backend
 
 Exclusive and multi-GPU workloads use Kubernetes `ResourceClaimTemplate`s so Kueue can account DRA GPUs natively and Kubernetes garbage-collects claims with their pods. Shared 1-GPU FFT stays on `ClaimLedger` untouched.

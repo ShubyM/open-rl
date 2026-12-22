@@ -445,7 +445,7 @@ export function renderRun(inventory) {
     const duty = Object.fromEntries((busy.data?.series || []).filter((s) => s.points.length).map((s) => [s.labels.UUID, Math.round(s.points.at(-1)[1])]));
     const slots = Object.fromEntries((busy.data?.series || []).filter((s) => s.labels.gpu != null).map((s) => [s.labels.UUID, s.labels.gpu]));
     const clipped = clipPlacements(adaptLanes(detail.data?.lanes || [], inventory.runs, view.id), range, detail.error, detail.status);
-    panel = `<div class="run-activity">${renderActivity({ placements: clipped, range, inventory, acrossNodes: true, duty, slots, error: detail.error, pending: detail.pending, pickLogs: true })}</div>`;
+    panel = `<div class="run-activity">${renderActivity({ placements: clipped, range, inventory, acrossNodes: true, duty, dutyError: busy.error || busy.data?.error, slots, error: detail.error, pending: detail.pending, pickLogs: true })}</div>`;
   }
 
   const problems = (run.pods || []).filter((p) => p.problem).map((p) => `<p class="source-error" role="status">${escape(`${p.name}: ${p.problem}`)}</p>`).join("");

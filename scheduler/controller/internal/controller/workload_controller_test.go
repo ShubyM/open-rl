@@ -1832,14 +1832,16 @@ func TestSharedWorkloadAppliesPriorityClassName(t *testing.T) {
 	fft := trainerWorker("shared-priority", "qwen-8b")
 	fft.Spec.Exclusive = false
 	fft.Spec.PriorityClassName = "interactive"
+	priority := int32(1000)
+	fft.Spec.Template.Spec.PriorityClassName, fft.Spec.Template.Spec.Priority = "template", &priority
 	r := newReconciler(t, append(enabledNode(), fft)...)
 	runReconcile(t, r, fft.Name)
 	pod := getPod(t, r, "orw-"+fft.Name)
 	if pod == nil {
 		t.Fatal("expected shared worker pod")
 	}
-	if pod.Spec.PriorityClassName != "interactive" {
-		t.Fatalf("shared pod priorityClassName = %q, want interactive", pod.Spec.PriorityClassName)
+	if pod.Spec.PriorityClassName != "interactive" || pod.Spec.Priority != nil {
+		t.Fatalf("shared pod priority = (%q, %v), want interactive from the Workload spec", pod.Spec.PriorityClassName, pod.Spec.Priority)
 	}
 }
 
