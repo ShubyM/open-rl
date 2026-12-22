@@ -1140,7 +1140,8 @@ trainer = <span class="k">await</span> svc.create_lora_training_client_async(
     <span class="fl">--node-labels</span> openrl.io/enabled=true,\
                   gke-no-default-nvidia-gpu-device-plugin=true
 <span class="p">$ </span><span class="cmd">kubectl</span> apply <span class="fl">-f</span> nvidia-driver-installer/cos/daemonset-preloaded-latest.yaml
-<span class="p">$ </span><span class="cmd">helm</span> install nvidia-dra-driver-gpu nvidia/nvidia-dra-driver-gpu</pre>
+<span class="p">$ </span><span class="cmd">helm</span> install dra-driver-nvidia-gpu \
+    oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu</pre>
           </div></div>
           <div class="step"><span class="n">3</span><div>
             <p>Install OpenRL. The standard manifest enables both LoRA and full fine-tuning.</p>

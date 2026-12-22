@@ -60,15 +60,13 @@ Install the preloaded Container-Optimized OS (COS) NVIDIA driver DaemonSet:
 kubectl apply -f https://raw.githubusercontent.com/GoogleCloudPlatform/container-engine-accelerators/master/nvidia-driver-installer/cos/daemonset-preloaded-latest.yaml
 ```
 
-Install the experimental NVIDIA DRA Driver Helm chart (`nvidia-dra-driver-gpu`).
+Install the experimental NVIDIA DRA Driver Helm chart (`dra-driver-nvidia-gpu`).
 > [!IMPORTANT]
 > **Gotcha - GPU DeviceClass Guard**: By default, the Helm chart disables publishing `DeviceClass: gpu.nvidia.com`. You **must** pass `--set resources.gpus.enabled=true --set gpuResourcesEnabledOverride=true` to force the kubelet plugin to register physical GPU resource slices.
 
 ```bash
-helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
-
-helm install nvidia-dra-driver-gpu nvidia/nvidia-dra-driver-gpu \
-  --version="25.8.0" --create-namespace --namespace nvidia-dra-driver-gpu \
+helm install dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
+  --version="0.5.1" --create-namespace --namespace nvidia-dra-driver-gpu \
   --set nvidiaDriverRoot="/home/kubernetes/bin/nvidia/" \
   --set resources.gpus.enabled=true \
   --set gpuResourcesEnabledOverride=true
@@ -77,7 +75,7 @@ helm install nvidia-dra-driver-gpu nvidia/nvidia-dra-driver-gpu \
 > [!TIP]
 > **Gotcha - ResourceQuota Scope Limitations**: In tenant or sandbox GCP projects (e.g. Anthos/Config Controller test environments), standard `ResourceQuota` policies often forbid Pods from requesting `system-node-critical` priority classes. If the DRA kubelet plugin fails to spawn, strip the priority class request:
 > ```bash
-> kubectl patch ds -n nvidia-dra-driver-gpu nvidia-dra-driver-gpu-kubelet-plugin \
+> kubectl patch ds -n nvidia-dra-driver-gpu dra-driver-nvidia-gpu-kubelet-plugin \
 >   --type=json -p='[{"op": "remove", "path": "/spec/template/spec/priorityClassName"}]'
 > ```
 

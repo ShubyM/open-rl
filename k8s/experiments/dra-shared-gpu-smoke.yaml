@@ -3,7 +3,7 @@
 # k8s/deploy/distributed-fft-timeslice relies on.
 #
 # Prereqs: GKE 1.35+, a DRA node pool with the default GPU device plugin
-# disabled, an NVIDIA driver installed manually, and the nvidia-dra-driver-gpu
+# disabled, an NVIDIA driver installed manually, and the dra-driver-nvidia-gpu
 # Helm chart running.
 #
 #   kubectl apply -f k8s/experiments/dra-shared-gpu-smoke.yaml

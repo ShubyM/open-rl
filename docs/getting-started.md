@@ -78,9 +78,8 @@ worker by claiming one:
 ```bash
 kubectl apply -f https://raw.githubusercontent.com/GoogleCloudPlatform/container-engine-accelerators/master/nvidia-driver-installer/cos/daemonset-preloaded-latest.yaml
 
-helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
-helm install nvidia-dra-driver-gpu nvidia/nvidia-dra-driver-gpu \
-  --version="25.8.0" --create-namespace --namespace nvidia-dra-driver-gpu \
+helm install dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
+  --version="0.5.1" --create-namespace --namespace nvidia-dra-driver-gpu \
   --set nvidiaDriverRoot="/home/kubernetes/bin/nvidia/" \
   --set gpuResourcesEnabledOverride=true
 ```

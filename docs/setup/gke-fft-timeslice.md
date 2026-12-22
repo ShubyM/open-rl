@@ -193,7 +193,7 @@ the relevant pod and process set.
   owns physical snapshot/restore.
 - A working NVIDIA GPU driver on the DRA node. The llm-d snapshot path uses
   CUDA checkpointing under the hood, so use driver **r570 or newer**.
-- The **NVIDIA DRA GPU driver** (Helm chart `nvidia-dra-driver-gpu` >= 25.8.0),
+- The **NVIDIA DRA GPU driver** (Helm chart `dra-driver-nvidia-gpu` >= 0.5.1),
   which publishes the ResourceSlices the scheduler places against.
 - Helm v3 for the DRA-driver chart.
 
@@ -234,9 +234,8 @@ Then install the NVIDIA DRA driver, which is the kubelet plugin that discovers
 GPUs and serves `ResourceClaim` allocations:
 
 ```bash
-helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
-helm install nvidia-dra-driver-gpu nvidia/nvidia-dra-driver-gpu \
-  --version="25.8.0" --create-namespace --namespace nvidia-dra-driver-gpu \
+helm install dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
+  --version="0.5.1" --create-namespace --namespace nvidia-dra-driver-gpu \
   --set nvidiaDriverRoot="/home/kubernetes/bin/nvidia/" \
   --set gpuResourcesEnabledOverride=true
 ```
@@ -250,7 +249,7 @@ Notes:
   OpenRL time slicer decides which one may run a CUDA batch at a time.
 - Upstream caveat: DRA for GPUs is a supported GKE path on 1.35+, but GPU
   allocation is still marked experimental in the upstream
-  [k8s-dra-driver-gpu](https://github.com/NVIDIA/k8s-dra-driver-gpu) repo. If
+  [dra-driver-nvidia-gpu](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu) repo. If
   it misbehaves or the cluster is pre-1.35, this deployment has no fallback:
   the scheduler places through DRA claims and nothing else.
 
