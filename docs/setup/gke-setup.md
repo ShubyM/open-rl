@@ -220,6 +220,16 @@ curl http://127.0.0.1:23500/api/v1/get_server_capabilities
 
 The OpenRL server is now available at `http://127.0.0.1:23500`.
 
+## Shared Clusters
+
+On a cluster other teams use, anyone with the `edit` role in a namespace can claim this pool's GPUs through DRA. If only OpenRL should use the pool, reserve NVIDIA GPU claims for `openrl-system` with an admission policy. This needs Kubernetes 1.34 or newer:
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/openrl-dev/openrl/main/k8s/deploy/shared-cluster/restrict-gpu-claims.yaml
+```
+
+Kubernetes now refuses a new `ResourceClaim` or `ResourceClaimTemplate` for an NVIDIA GPU in any other namespace. Claims that already exist keep working until they are deleted. If teams are meant to share the pool, use [Kueue](kueue.md) instead, since this policy blocks their claims.
+
 ## 5. Clean Up
 
 Delete the cluster:

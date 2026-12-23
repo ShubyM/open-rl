@@ -1,0 +1,48 @@
+# Lets only openrl-system claim NVIDIA GPUs through DRA, for clusters where other
+# teams must stay off OpenRL's GPU pool. Setup is in docs/setup/gke-setup.md.
+# Needs Kubernetes 1.34 or newer, which serves resource.k8s.io/v1.
+#
+# Do not apply it where teams share the pool through gpu.nvidia.com claims, as in
+# docs/setup/kueue.md: it blocks those claims.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: restrict-nvidia-gpu-claims
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    # v1 only, so the default Equivalent matchPolicy converts older versions to this shape.
+    # CREATE only: requests are immutable, and denying UPDATE would stop
+    # Kubernetes from removing the finalizer on claims that already exist.
+    - apiGroups: ["resource.k8s.io"]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["resourceclaims", "resourceclaimtemplates"]
+  variables:
+  - name: requests
+    expression: >-
+      request.resource.resource == 'resourceclaimtemplates'
+      ? object.spec.?spec.?devices.?requests.orValue([])
+      : object.spec.?devices.?requests.orValue([])
+  validations:
+  - expression: >-
+      !variables.requests.exists(r,
+        (has(r.exactly) && r.exactly.deviceClassName.endsWith('.nvidia.com')) ||
+        (has(r.firstAvailable) && r.firstAvailable.exists(s, s.deviceClassName.endsWith('.nvidia.com'))))
+    message: NVIDIA GPU claims are reserved for openrl-system
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: restrict-nvidia-gpu-claims
+spec:
+  policyName: restrict-nvidia-gpu-claims
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: NotIn
+        values: ["openrl-system"]
